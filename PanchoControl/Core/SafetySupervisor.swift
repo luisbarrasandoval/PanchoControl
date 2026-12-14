@@ -50,6 +50,25 @@ struct PreFlightResult: Sendable, Equatable {
     let useRelativeNoGPS: Bool
     let failureReason: String?
     let failureCategory: LogCategory
+    var batteryWarning: String? = nil
+}
+
+struct RouteCheck: Equatable, Sendable {
+    let distanceFailure: String?
+    let requiredPercent: Int
+    let availablePercent: Int?
+    let reservePercent: Int
+
+    var batteryWarning: String? {
+        guard requiredPercent > 100 || availablePercent.map({ $0 < requiredPercent }) == true else {
+            return nil
+        }
+        let available = availablePercent.map { "Disponible \($0)%." } ?? "Sin lectura de batería."
+        let estimate = "La ruta requiere aproximadamente \(requiredPercent)% con la reserva del \(reservePercent)%."
+        return requiredPercent > 100
+            ? "\(available) \(estimate) La estimación supera una carga completa."
+            : "\(available) \(estimate)"
+    }
 }
 
 enum PreFlightValidator {
@@ -59,34 +78,66 @@ enum PreFlightValidator {
     /// Conservative energy budget for DJI Neo 2 (~151 g): ~1% battery per 18 m of horizontal flight.
     static let metersPerBatteryPercent: Double = 18.0
 
-    /// Estimates minimum battery percentage required to fly `mission` from `startIndex` and return to `origin`.
-    static func estimatedRequiredBatteryPercent(
-        mission: MissionPlan,
-        startIndex: Int,
-        originLat: Double,
-        originLon: Double,
-        reservePercent: Int
-    ) -> Int {
-        guard mission.waypoints.indices.contains(startIndex) else { return reservePercent }
-        let slice = Array(mission.waypoints[startIndex...])
-        var totalMeters = GeoMath.distanceMeters(
-            fromLat: originLat, fromLon: originLon,
-            toLat: slice[0].latitude, toLon: slice[0].longitude
-        )
-        for i in 1..<slice.count {
-            totalMeters += GeoMath.distanceMeters(
-                fromLat: slice[i - 1].latitude, fromLon: slice[i - 1].longitude,
-                toLat: slice[i].latitude, toLon: slice[i].longitude
-            )
+    /// Check only the legs that will be flown, including the approach from the current position.
+    /// Budget the direct return to the same Home used by the runtime geofence.
+    static func checkRoute(
+        mission: MissionPlan, startIndex: Int, telemetry: DroneTelemetry, safety: SafetyLimits,
+        homeCoordinate: CLLocationCoordinate2D?, relativeNoGPS: Bool
+    ) -> RouteCheck {
+        let reserve = relativeNoGPS ? max(safety.lowBatteryWarningPercent, 20) : safety.lowBatteryWarningPercent
+        var distanceFailure: String?
+        var meters = 0.0
+        if relativeNoGPS {
+            // Scripts have no reliable GPS origin. Use their commanded horizontal distances.
+            for (i, step) in mission.relativeSteps.enumerated() where i >= startIndex {
+                switch step.kind {
+                case .forward, .backward, .left, .right:
+                    meters += abs(step.value)
+                    if distanceFailure == nil, SafetyLimits.exceedsLegLimit(abs(step.value)) {
+                        distanceFailure = "El paso \(i + 1) supera el máximo de 1 km."
+                    }
+                default: break
+                }
+            }
+        } else if mission.waypoints.indices.contains(startIndex) {
+            let home = homeCoordinate ?? telemetry.coordinate
+            var previous = telemetry.coordinate
+            var distanceHome = 0.0
+            for i in startIndex..<mission.waypoints.count {
+                let wp = mission.waypoints[i]
+                let leg = GeoMath.distanceMeters(
+                    fromLat: previous.latitude, fromLon: previous.longitude,
+                    toLat: wp.latitude, toLon: wp.longitude
+                )
+                distanceHome = GeoMath.distanceMeters(
+                    fromLat: home.latitude, fromLon: home.longitude,
+                    toLat: wp.latitude, toLon: wp.longitude
+                )
+                if distanceFailure == nil {
+                    if !leg.isFinite || !distanceHome.isFinite {
+                        distanceFailure = "Coordenadas inválidas en WP \(i + 1)."
+                    } else if SafetyLimits.exceedsLegLimit(leg) {
+                        let segment = i == startIndex ? "Aproximación a WP \(i + 1)" : "WP \(i) → WP \(i + 1)"
+                        distanceFailure = "\(segment) supera el máximo de 1 km (\(Int(ceil(leg))) m)."
+                    } else if safety.exceedsHomeRadius(distanceHome) {
+                        distanceFailure = String(
+                            format: "WP %d a %.0f m de Home, fuera de la geovalla de %.0f m.",
+                            i + 1, distanceHome, safety.maxDistanceFromHomeMeters
+                        )
+                    }
+                }
+                meters += leg
+                previous = wp.coordinate
+            }
+            meters += distanceHome
         }
-        if let last = slice.last {
-            totalMeters += GeoMath.distanceMeters(
-                fromLat: last.latitude, fromLon: last.longitude,
-                toLat: originLat, toLon: originLon
-            )
+        // Show the full shortfall even when the route would require more than one charge.
+        guard let required = Int(exactly: Double(reserve) + ceil(meters / metersPerBatteryPercent)) else {
+            return RouteCheck(distanceFailure: distanceFailure ?? "Distancia de ruta inválida.",
+                              requiredPercent: reserve, availablePercent: telemetry.batteryPercent, reservePercent: reserve)
         }
-        let flightPercent = Int(ceil(totalMeters / metersPerBatteryPercent))
-        return min(95, max(reservePercent, reservePercent + flightPercent))
+        return RouteCheck(distanceFailure: distanceFailure, requiredPercent: required,
+                          availablePercent: telemetry.batteryPercent, reservePercent: reserve)
     }
 
     static func validate(
@@ -96,6 +147,7 @@ enum PreFlightValidator {
         telemetry: DroneTelemetry,
         safety: SafetyLimits,
         physicalStickDeflected: Bool,
+        homeCoordinate: CLLocationCoordinate2D? = nil,
         now: Date = Date()
     ) -> PreFlightResult {
         guard let mission, !mission.waypoints.isEmpty else {
@@ -177,68 +229,18 @@ enum PreFlightValidator {
             }
         }
 
-        // 6. Full-mission geofence validation (all waypoints from startIndex onward must lie within geofence)
-        let safeStart = mission.waypoints.indices.contains(startIndex) ? startIndex : 0
-        if !useRelativeNoGPS {
-            let entryWP = mission.waypoints[safeStart]
-            let distToEntry = GeoMath.distanceMeters(
-                fromLat: telemetry.latitude, fromLon: telemetry.longitude,
-                toLat: entryWP.latitude, toLon: entryWP.longitude
-            )
-            if distToEntry > safety.maxDistanceFromHomeMeters {
-                return PreFlightResult(
-                    ok: false,
-                    useRelativeNoGPS: false,
-                    failureReason: String(
-                        format: "Bloqueado: %@ está a %.0f m y supera tu geovalla (%.0f m). Traslada la ruta a tu posición o elige un WP más cercano.",
-                        entryWP.label, distToEntry, safety.maxDistanceFromHomeMeters
-                    ),
-                    failureCategory: .safety
-                )
-            }
-
-            // Also verify remaining waypoints in the route are inside geofence
-            for wp in mission.waypoints[safeStart...] {
-                let d = GeoMath.distanceMeters(
-                    fromLat: telemetry.latitude, fromLon: telemetry.longitude,
-                    toLat: wp.latitude, toLon: wp.longitude
-                )
-                if d > safety.maxDistanceFromHomeMeters {
-                    return PreFlightResult(
-                        ok: false,
-                        useRelativeNoGPS: false,
-                        failureReason: String(
-                            format: "Bloqueado: %@ queda a %.0f m y excede tu geovalla (%.0f m). Aumenta el límite o acorta la ruta.",
-                            wp.label, d, safety.maxDistanceFromHomeMeters
-                        ),
-                        failureCategory: .safety
-                    )
-                }
-            }
+        // 6. Route geometry and battery, shared with the launch sheet.
+        let safeStart = !useRelativeNoGPS && mission.waypoints.indices.contains(startIndex) ? startIndex : 0
+        let route = checkRoute(
+            mission: mission, startIndex: safeStart, telemetry: telemetry, safety: safety,
+            homeCoordinate: homeCoordinate, relativeNoGPS: useRelativeNoGPS
+        )
+        if let reason = route.distanceFailure {
+            return PreFlightResult(ok: false, useRelativeNoGPS: false, failureReason: reason, failureCategory: .safety)
         }
 
-        // 7. Battery sufficiency check (when battery telemetry is available)
-        if let bat = telemetry.batteryPercent {
-            let required = useRelativeNoGPS
-                ? max(safety.lowBatteryWarningPercent, 20)
-                : estimatedRequiredBatteryPercent(
-                    mission: mission,
-                    startIndex: safeStart,
-                    originLat: telemetry.latitude,
-                    originLon: telemetry.longitude,
-                    reservePercent: safety.lowBatteryWarningPercent
-                )
-            if bat < required {
-                return PreFlightResult(
-                    ok: false,
-                    useRelativeNoGPS: false,
-                    failureReason: "Bloqueado: batería insuficiente (\(bat)%, se estima ≥ \(required)% incluyendo margen de retorno).",
-                    failureCategory: .safety
-                )
-            }
-        }
-
-        return PreFlightResult(ok: true, useRelativeNoGPS: useRelativeNoGPS, failureReason: nil, failureCategory: .mission)
+        return PreFlightResult(ok: true, useRelativeNoGPS: useRelativeNoGPS, failureReason: nil,
+                               failureCategory: .mission, batteryWarning: route.batteryWarning)
     }
 }
 
@@ -357,7 +359,7 @@ struct SafetySupervisor: Sendable {
                 fromLat: home.latitude, fromLon: home.longitude,
                 toLat: telemetry.latitude, toLon: telemetry.longitude
             )
-            if distHome > safety.maxDistanceFromHomeMeters {
+            if safety.exceedsHomeRadius(distHome) {
                 return .emergencyStop(String(format: "Geovalla excedida (%.0fm desde Home)", distHome))
             }
         }

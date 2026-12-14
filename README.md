@@ -76,6 +76,10 @@ Flight execution is governed by an explicit finite state machine (`idle`, `runni
   - **Link & Telemetry Health:** Aborts in `< 0.1 s` on physical USB/MFi disconnect and triggers failsafe on OSD timeout (`2.5 s`, tuned for brief OSD dips under 20 Hz TX + HEVC video load).
   - **Battery & Geofences:** Enforces configurable low-battery thresholds, maximum relative altitude, and maximum distance from Home.
 
+The approach to the selected entry waypoint and each subsequent horizontal leg can be up to **1 km**. The separate Home geofence defaults to a 1 km radius and can be reduced in **Misiones**.
+
+The launch screen estimates battery demand using the app’s distance heuristic of 1% per 18 m plus the configured reserve (20% by default). GPS missions include the approach, all remaining legs, and a direct return to Home. Relative missions without GPS use commanded horizontal distances. When the estimate exceeds the available charge or 100%, the pilot can cancel or confirm that launch. The app rechecks flight conditions on confirmation, warns when a battery reading is missing, and checks the remaining route during flight. Critical battery responses stay active. The estimate does not model wind, climbs, hover time, or battery health.
+
 ### 4. DUML Wire Protocol & 11-Bit Packed Stick Encoding
 - **DUML v1 Framing (`0x55`):** Encodes and verifies frames with **CRC-8** header checksums (reflected polynomial `0x8C`, init `0x77`) and **CRC-16** payload checksums (reflected polynomial `0x8408`, init `0x3692`), plus incremental stream parsing and `0x51/0x01` transparent-transmission tunnel wrapping for Flight Controller commands.
 - **Virtual Stick Packets (`0x01/0x0a`):** Packs four 11-bit little-endian channels (`roll`, `pitch`, `throttle`, `yaw`) mapped from `[-1.0, +1.0]` into `364..1024..1684` starting at bit 24 of a 28-byte payload, accompanied by a 24-bit rolling counter.
@@ -107,7 +111,7 @@ Flight execution is governed by an explicit finite state machine (`idle`, `runni
    ```
 2. Open `PanchoControl.xcodeproj` in Xcode.
 3. Select the **PanchoControl** target → **Signing & Capabilities**, choose your **Team**, and update the **Bundle Identifier** if needed.
-4. Build and run on a physical iOS device, or run the unit test suite (`Cmd + U`, 34 tests covering DUML, guidance, sanity filtering, KMZ parsing/editing, and safety rules).
+4. Build and run on a physical iOS device, or run the unit test suite (`Cmd + U`, covering DUML, guidance, sanity filtering, KMZ parsing/editing, and safety rules).
 
 ---
 

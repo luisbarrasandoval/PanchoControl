@@ -116,10 +116,12 @@ struct FlightMapView: View {
                     mapPlannerBar
                 }
 
-                if controller.isLowBattery {
+                if controller.isLowBattery || (controller.missionState.isActive && controller.routeBatteryWarning != nil) {
                     HStack(spacing: 6) {
                         Image(systemName: "battery.25percent")
-                        Text("Batería baja (\(controller.telemetry.batteryPercent ?? 0)%) — regresa a Home pronto")
+                        Text(controller.isLowBattery
+                            ? "Batería baja (\(controller.telemetry.batteryPercent ?? 0)%) — regresa a Home pronto"
+                            : controller.routeBatteryWarning ?? "")
                             .font(.caption.weight(.bold))
                     }
                     .foregroundStyle(.white)
@@ -283,15 +285,9 @@ struct FlightMapView: View {
         } message: {
             Text("El Neo 2 volará hacia el punto Home registrado manteniendo una altura mínima segura.")
         }
+        .modifier(BatteryLaunchAlert(controller: controller, enabled: !showLaunchConfigSheet))
         .sheet(isPresented: $showLaunchConfigSheet) {
-            MissionLaunchConfigSheet(
-                controller: controller,
-                options: $launchOptions,
-                onLaunch: {
-                    showLaunchConfigSheet = false
-                    controller.startMission(with: launchOptions)
-                }
-            )
+            MissionLaunchConfigSheet(controller: controller, options: $launchOptions)
         }
         .alert(
             "¿\(pendingDiscreteAction?.label ?? "Ejecutar") el Neo 2?",
@@ -388,7 +384,7 @@ struct FlightMapView: View {
                 Circle()
                     .fill(statusColor)
                     .frame(width: 8, height: 8)
-                Text(controller.missionState.label)
+                Text(controller.approachWaypoint?.label ?? controller.missionState.label)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
             }
@@ -862,7 +858,7 @@ struct FlightMapView: View {
     }
 
     private func prepareLaunchOptions() {
-        let mission = controller.mission
+        let mission = controller.loadedMission
         let defaultAlt = min(
             max(5.0, mission?.waypoints.first?.altitudeMeters ?? 15.0),
             controller.safety.maxAltitudeMeters
@@ -872,7 +868,7 @@ struct FlightMapView: View {
             fixedAltitudeMeters: defaultAlt,
             overrideSpeed: false,
             fixedSpeedMs: min(6.0, max(0.5, mission?.waypoints.first?.speedMs ?? 2.0)),
-            capturePhotoAtEveryWaypoint: mission?.waypoints.allSatisfy(\.capturePhoto) ?? false,
+            capturePhotoAtEveryWaypoint: false,
             maxStickScale: controller.safety.maxStickScale,
             finishAction: controller.safety.finishAction,
             entryMode: .firstWaypoint,
@@ -1010,10 +1006,31 @@ private struct AIOverlayView: View {
 
 // MARK: - Pre-Flight Mission Launch Configuration Sheet
 
+/// A checkpoint can be resumed from the map, while normal launches start inside the sheet.
+private struct BatteryLaunchAlert: ViewModifier {
+    let controller: PanchoController
+    var enabled = true
+    @State private var presented = false
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: controller.pendingBatteryLaunch?.id) { _, id in
+                presented = enabled && id != nil
+            }
+            .alert("Batería estimada insuficiente", isPresented: $presented,
+                   presenting: controller.pendingBatteryLaunch) { pending in
+                Button("Cancelar", role: .cancel) { controller.cancelBatteryLaunch() }
+                Button("Continuar", role: .destructive) { controller.confirmBatteryLaunch(id: pending.id) }
+            } message: { pending in
+                Text(pending.message)
+            }
+    }
+}
+
 private struct MissionLaunchConfigSheet: View {
     @Bindable var controller: PanchoController
     @Binding var options: MissionLaunchOptions
-    let onLaunch: () -> Void
+    @State private var launchError: String?
     @Environment(\.dismiss) private var dismiss
 
     private var isAirborne: Bool {
@@ -1021,11 +1038,11 @@ private struct MissionLaunchConfigSheet: View {
     }
 
     private var willRunRelativeNoGPS: Bool {
-        !controller.hasAdequateGPS && (controller.mission?.supportsNoGPSExecution ?? false)
+        !controller.hasAdequateGPS && (controller.loadedMission?.supportsNoGPSExecution ?? false)
     }
 
     private var resolvedEntryIndex: Int {
-        guard let mission = controller.mission else { return 0 }
+        guard let mission = controller.loadedMission else { return 0 }
         return controller.resolveEntryIndex(for: options, in: mission)
     }
 
@@ -1033,9 +1050,13 @@ private struct MissionLaunchConfigSheet: View {
         controller.distanceToWaypoint(at: resolvedEntryIndex)
     }
 
-    private var isEntryOutsideGeofence: Bool {
-        guard let dist = distanceToEntryMeters else { return false }
-        return dist > controller.safety.maxDistanceFromHomeMeters
+    private var routeCheck: RouteCheck? {
+        guard let mission = controller.loadedMission, controller.hasAdequateGPS || willRunRelativeNoGPS else { return nil }
+        return PreFlightValidator.checkRoute(
+            mission: mission, startIndex: willRunRelativeNoGPS ? 0 : resolvedEntryIndex,
+            telemetry: controller.telemetry, safety: controller.safety,
+            homeCoordinate: controller.homeCoordinate, relativeNoGPS: willRunRelativeNoGPS
+        )
     }
 
     private var gpsStatusDetail: String {
@@ -1049,12 +1070,35 @@ private struct MissionLaunchConfigSheet: View {
     }
 
     var body: some View {
+        let check = routeCheck
         NavigationStack {
             Form {
-                if let mission = controller.mission {
+                if let mission = controller.loadedMission {
                     Section("Resumen de ruta") {
                         LabeledContent("Misión", value: mission.name)
                         LabeledContent("Waypoints / Distancia", value: "\(mission.waypoints.count) WP · \(String(format: "%.0f m", mission.totalDistanceMeters))")
+                        if let failure = check?.distanceFailure ?? launchError {
+                            Label(failure, systemImage: "exclamationmark.triangle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.red)
+                        }
+                        if let check {
+                            LabeledContent("Batería estimada para la ruta", value: "\(check.requiredPercent)%")
+                            Text(willRunRelativeNoGPS
+                                 ? "Desplazamientos y \(check.reservePercent)% de reserva."
+                                 : "Incluye aproximación, regreso a Home y \(check.reservePercent)% de reserva.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let warning = check.batteryWarning {
+                                Label(warning, systemImage: "battery.25percent")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                        if controller.telemetry.batteryPercent == nil {
+                            Label("Sin lectura de batería. Comprueba la carga antes de iniciar.", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.orange)
+                        }
                         if willRunRelativeNoGPS {
                             Label("Sin GPS: se ejecutará en modo relativo por bloques (IMU + brújula).", systemImage: "gyroscope")
                                 .font(.caption.weight(.semibold))
@@ -1156,15 +1200,16 @@ private struct MissionLaunchConfigSheet: View {
                         )
                     }
                     if !willRunRelativeNoGPS, let dist = distanceToEntryMeters {
-                        let distColor: Color = isEntryOutsideGeofence ? .red : (dist > 50 ? .orange : .green)
+                        let exceedsApproachLimit = SafetyLimits.exceedsLegLimit(dist)
+                        let distColor: Color = exceedsApproachLimit ? .red : (dist > 50 ? .orange : .green)
                         HStack {
-                            Image(systemName: isEntryOutsideGeofence ? "xmark.octagon.fill" : (dist > 50 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
+                            Image(systemName: exceedsApproachLimit ? "xmark.octagon.fill" : (dist > 50 ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"))
                                 .foregroundStyle(distColor)
                             Text("Distancia a WP \(resolvedEntryIndex + 1)")
                             Spacer()
-                            Text(String(format: "%.0f m (máx %.0f m)", dist, controller.safety.maxDistanceFromHomeMeters))
+                            Text(String(format: "%.0f m (máx %.0f m)", dist, SafetyLimits.maxLegMeters))
                                 .font(.caption.monospacedDigit())
-                                .foregroundStyle(isEntryOutsideGeofence ? .red : .secondary)
+                                .foregroundStyle(exceedsApproachLimit ? .red : .secondary)
                         }
                         if dist > 5.0 && controller.telemetry.hasValidGPS {
                             Button {
@@ -1175,7 +1220,7 @@ private struct MissionLaunchConfigSheet: View {
                                 Label("Trasladar ruta a mi posición actual", systemImage: "location.viewfinder")
                                     .font(.subheadline.weight(.semibold))
                             }
-                            .tint(isEntryOutsideGeofence ? .red : .blue)
+                            .tint(exceedsApproachLimit ? .red : .blue)
                         }
                     }
                     checkRow(
@@ -1183,21 +1228,8 @@ private struct MissionLaunchConfigSheet: View {
                         ok: PreFlightValidator.validMissionFlightStates.contains(controller.telemetry.flightStateCode),
                         detail: controller.telemetry.flightModeName
                     )
-                    if let bat = controller.telemetry.batteryPercent, let mission = controller.mission {
-                        let req = willRunRelativeNoGPS
-                            ? max(controller.safety.lowBatteryWarningPercent, 20)
-                            : PreFlightValidator.estimatedRequiredBatteryPercent(
-                                mission: mission,
-                                startIndex: resolvedEntryIndex,
-                                originLat: controller.telemetry.latitude,
-                                originLon: controller.telemetry.longitude,
-                                reservePercent: controller.safety.lowBatteryWarningPercent
-                            )
-                        checkRow(
-                            "Batería suficiente (req ≥ \(req)%)",
-                            ok: bat >= req,
-                            detail: "\(bat)%"
-                        )
+                    if let check, let battery = check.availablePercent {
+                        checkRow("Batería disponible", ok: check.batteryWarning == nil, detail: "\(battery)%")
                     }
                     checkRow(
                         "Dron en vuelo (≥ 0.5 m)",
@@ -1206,6 +1238,13 @@ private struct MissionLaunchConfigSheet: View {
                     )
                 }
             }
+            .modifier(BatteryLaunchAlert(controller: controller))
+            .onChange(of: controller.missionState.isActive) { _, active in
+                if active { dismiss() }
+            }
+            .onChange(of: controller.lastMissionError) { _, error in launchError = error }
+            .onChange(of: options) { launchError = nil }
+            .onDisappear { controller.cancelBatteryLaunch() }
             .navigationTitle("Configurar Vuelo")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1214,8 +1253,10 @@ private struct MissionLaunchConfigSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Iniciar Vuelo") {
-                        onLaunch()
+                        controller.startMission(with: options)
+                        launchError = controller.lastMissionError
                     }
+                    .disabled(check?.distanceFailure != nil)
                     .bold()
                     .tint(.blue)
                 }

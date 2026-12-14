@@ -9,6 +9,9 @@ struct SavedRoute: Sendable, Identifiable, Equatable, Codable {
     var sourceFormat: String
     var waypoints: [MissionWaypoint]
     var relativeSteps: [RelativeStep]?
+    var altitudeMode: AltitudeReferenceMode?
+    var hasAbsoluteAltitudeWarning: Bool?
+    var altitudeWarningMessage: String?
 
     var totalDistanceMeters: Double {
         MissionPlan(name: name, sourceFormat: sourceFormat, waypoints: waypoints).totalDistanceMeters
@@ -19,6 +22,9 @@ struct SavedRoute: Sendable, Identifiable, Equatable, Codable {
             name: name,
             sourceFormat: sourceFormat,
             waypoints: waypoints,
+            altitudeMode: altitudeMode ?? .relative,
+            hasAbsoluteAltitudeWarning: hasAbsoluteAltitudeWarning ?? (altitudeMode == .absolute),
+            altitudeWarningMessage: altitudeWarningMessage,
             relativeSteps: relativeSteps ?? []
         )
     }
@@ -29,7 +35,10 @@ struct SavedRoute: Sendable, Identifiable, Equatable, Codable {
         createdAt: Date,
         sourceFormat: String,
         waypoints: [MissionWaypoint],
-        relativeSteps: [RelativeStep]? = nil
+        relativeSteps: [RelativeStep]? = nil,
+        altitudeMode: AltitudeReferenceMode? = nil,
+        hasAbsoluteAltitudeWarning: Bool? = nil,
+        altitudeWarningMessage: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -37,6 +46,9 @@ struct SavedRoute: Sendable, Identifiable, Equatable, Codable {
         self.sourceFormat = sourceFormat
         self.waypoints = waypoints
         self.relativeSteps = relativeSteps
+        self.altitudeMode = altitudeMode
+        self.hasAbsoluteAltitudeWarning = hasAbsoluteAltitudeWarning
+        self.altitudeWarningMessage = altitudeWarningMessage
     }
 }
 
@@ -52,52 +64,35 @@ struct RouteRecorder: Sendable {
         MissionPlan(name: "", sourceFormat: "", waypoints: waypoints).totalDistanceMeters
     }
 
-    mutating func start(initialTelemetry: DroneTelemetry?) {
+    mutating func start(initialTelemetry: DroneTelemetry?, gimbalPitchDegrees: Double = 0) {
         waypoints.removeAll()
         isRecording = true
         if let t = initialTelemetry, t.hasValidGPS {
-            appendPoint(from: t, label: "Inicio")
+            appendPoint(from: t, gimbalPitchDegrees: gimbalPitchDegrees, label: "Inicio")
         }
     }
 
     /// Samples current telemetry and appends a waypoint if the drone moved beyond thresholds.
     @discardableResult
-    mutating func sample(_ telemetry: DroneTelemetry, force: Bool = false) -> Bool {
+    mutating func sample(_ telemetry: DroneTelemetry, gimbalPitchDegrees: Double = 0, force: Bool = false) -> Bool {
         guard isRecording, telemetry.hasValidGPS else { return false }
 
-        if let last = waypoints.last {
-            if !force {
-                let horiz = GeoMath.distanceMeters(
-                    fromLat: last.latitude, fromLon: last.longitude,
-                    toLat: telemetry.latitude, toLon: telemetry.longitude
-                )
-                let altDelta = abs(telemetry.relativeAltitude - last.altitudeMeters)
-                guard horiz >= minHorizontalStepMeters || altDelta >= minAltitudeDeltaMeters else {
-                    return false
-                }
-            }
+        if !force, !shouldAppend(telemetry, pitch: gimbalPitchDegrees, final: false) {
+            return false
         }
         appendPoint(
             from: telemetry,
+            gimbalPitchDegrees: gimbalPitchDegrees,
             label: force ? "Foto \(waypoints.count + 1)" : "WP \(waypoints.count + 1)",
             capturePhoto: force
         )
         return true
     }
 
-    mutating func stop(finalTelemetry: DroneTelemetry?) -> [MissionWaypoint] {
-        if isRecording, let t = finalTelemetry, t.hasValidGPS {
-            if let last = waypoints.last {
-                let dist = GeoMath.distanceMeters(
-                    fromLat: last.latitude, fromLon: last.longitude,
-                    toLat: t.latitude, toLon: t.longitude
-                )
-                if dist >= 0.5 || abs(t.relativeAltitude - last.altitudeMeters) >= 0.5 {
-                    appendPoint(from: t, label: "Fin", capturePhoto: false)
-                }
-            } else {
-                appendPoint(from: t, label: "Fin", capturePhoto: false)
-            }
+    mutating func stop(finalTelemetry: DroneTelemetry?, gimbalPitchDegrees: Double = 0) -> [MissionWaypoint] {
+        if isRecording, let t = finalTelemetry, t.hasValidGPS,
+           shouldAppend(t, pitch: gimbalPitchDegrees, final: true) {
+            appendPoint(from: t, gimbalPitchDegrees: gimbalPitchDegrees, label: "Fin")
         }
         isRecording = false
         return waypoints
@@ -108,7 +103,21 @@ struct RouteRecorder: Sendable {
         waypoints.removeAll()
     }
 
-    private mutating func appendPoint(from telemetry: DroneTelemetry, label: String, capturePhoto: Bool = false) {
+    private func shouldAppend(_ telemetry: DroneTelemetry, pitch: Double, final: Bool) -> Bool {
+        guard let last = waypoints.last else { return true }
+        let distance = GeoMath.distanceMeters(
+            fromLat: last.latitude, fromLon: last.longitude,
+            toLat: telemetry.latitude, toLon: telemetry.longitude
+        )
+        let altitudeChange = abs(telemetry.relativeAltitude - last.altitudeMeters)
+        let turn = GeoMath.wrapAngle180(telemetry.heading360 - (last.targetYawDegrees ?? telemetry.heading360))
+        return distance >= (final ? 0.5 : minHorizontalStepMeters)
+            || altitudeChange >= (final ? 0.5 : minAltitudeDeltaMeters)
+            || abs(turn) >= (final ? 8 : 15)
+            || pitch != last.gimbalPitchDegrees
+    }
+
+    private mutating func appendPoint(from telemetry: DroneTelemetry, gimbalPitchDegrees: Double, label: String, capturePhoto: Bool = false) {
         let speed = max(1.0, min(6.0, telemetry.horizontalSpeedMs > 0.4 ? telemetry.horizontalSpeedMs : 2.0))
         waypoints.append(MissionWaypoint(
             index: waypoints.count,
@@ -118,6 +127,7 @@ struct RouteRecorder: Sendable {
             speedMs: speed,
             hoverSeconds: capturePhoto ? 1.0 : 0.0,
             targetYawDegrees: telemetry.heading360,
+            gimbalPitchDegrees: gimbalPitchDegrees,
             capturePhoto: capturePhoto,
             label: label
         ))
@@ -132,14 +142,24 @@ enum KMLExporter {
         var placemarks = ""
         var lineCoords = [String]()
 
+        let mode = route.altitudeMode == .absolute || route.hasAbsoluteAltitudeWarning == true
+            ? "absolute" : "relativeToGround"
         for wp in route.waypoints {
-            let coordStr = String(format: "%.7f,%.7f,%.2f", wp.longitude, wp.latitude, wp.altitudeMeters)
+            let coordStr = "\(wp.longitude),\(wp.latitude),\(wp.altitudeMeters)"
+            let fields: [(String, Double?)] = [
+                ("waypointSpeed", wp.speedMs), ("hoverTime", wp.hoverSeconds),
+                ("waypointHeadingAngle", wp.targetYawDegrees), ("gimbalPitchAngle", wp.gimbalPitchDegrees)
+            ]
+            let metadata = fields.compactMap { name, value in
+                value.map { "<Data name=\"pancho.\(name)\"><value>\($0)</value></Data>" }
+            }.joined()
             lineCoords.append(coordStr)
             placemarks += """
                 <Placemark>
                   <name>\(xmlEscape(wp.label))</name>
+                  <ExtendedData>\(metadata)</ExtendedData>
                   <Point>
-                    <altitudeMode>relativeToGround</altitudeMode>
+                    <altitudeMode>\(mode)</altitudeMode>
                     <coordinates>\(coordStr)</coordinates>
                   </Point>
                 </Placemark>
@@ -155,7 +175,7 @@ enum KMLExporter {
             <Placemark>
               <name>Trayectoria - \(escapedName)</name>
               <LineString>
-                <altitudeMode>relativeToGround</altitudeMode>
+                <altitudeMode>\(mode)</altitudeMode>
                 <coordinates>\(lineCoords.joined(separator: " "))</coordinates>
               </LineString>
             </Placemark>
@@ -203,7 +223,10 @@ final class RouteStore: Sendable {
                 guard let data = try? Data(contentsOf: url) else { return nil }
                 return try? decoder.decode(SavedRoute.self, from: data)
             }
-            .sorted { $0.createdAt > $1.createdAt }
+            .sorted {
+                if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
+                return $0.id.uuidString < $1.id.uuidString
+            }
     }
 
     func save(_ route: SavedRoute) throws {

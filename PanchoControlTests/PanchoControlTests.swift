@@ -367,6 +367,179 @@ final class PanchoControlTests: XCTestCase {
         XCTAssertEqual(out.stick.pitch, 0.0, accuracy: 0.05)
     }
 
+    func testWPMLHonorsWaypointOrderCameraAndSpeedAtCoincidentPoints() throws {
+        let xml = """
+        <kml xmlns:wpml="http://www.dji.com/wpmz/1.0.2"><Document>
+          <wpml:autoFlightSpeed>3</wpml:autoFlightSpeed>
+          <Placemark><wpml:index>1</wpml:index><Point><coordinates>-70,-33,12</coordinates></Point>
+            <wpml:gimbalPitchRotateAngle>-65</wpml:gimbalPitchRotateAngle>
+            <wpml:waypointHeadingAngle>75</wpml:waypointHeadingAngle></Placemark>
+          <Placemark><wpml:index>0</wpml:index><Point><coordinates>-70,-33,12</coordinates></Point>
+            <wpml:waypointSpeed>1.25</wpml:waypointSpeed>
+            <wpml:gimbalPitchAngle>-30</wpml:gimbalPitchAngle>
+            <wpml:waypointHeadingAngle>-10</wpml:waypointHeadingAngle></Placemark>
+        </Document></kml>
+        """
+        let kmz = buildStoredZip(path: "wpmz/waylines.wpml", content: Data(xml.utf8))
+        let plan = try MissionParser.parseKMZ(data: kmz)
+        XCTAssertEqual(plan.waypoints.map(\.index), [0, 1])
+        XCTAssertEqual(plan.waypoints.map(\.targetYawDegrees), [350, 75])
+        XCTAssertEqual(plan.waypoints.map(\.gimbalPitchDegrees), [-30, -65])
+        XCTAssertEqual(plan.waypoints.map(\.speedMs), [1.25, 3])
+    }
+
+    func testMissingCameraTargetsUseRouteGeometryAndInheritPitch() throws {
+        let xml = """
+        <kml><Placemark><LookAt><heading>210</heading><tilt>45</tilt></LookAt>
+        <LineString><coordinates>-70,-33,10 -70,-33,15 -69.9999,-33,15 -69.9999,-32.9999,15</coordinates></LineString>
+        </Placemark></kml>
+        """
+        var plan = try MissionParser.parseKML(data: Data(xml.utf8))
+        plan.waypoints[1].gimbalPitchDegrees = -30
+        plan.resolveCameraTargets()
+        XCTAssertEqual(plan.waypoints.map(\.gimbalPitchDegrees), [0, -30, -30, -30])
+        for wp in plan.waypoints.prefix(3) {
+            XCTAssertEqual(try XCTUnwrap(wp.targetYawDegrees), 90, accuracy: 0.001)
+        }
+        XCTAssertEqual(try XCTUnwrap(plan.waypoints.last?.targetYawDegrees), 0, accuracy: 0.001)
+        let resolved = plan
+        plan.resolveCameraTargets()
+        XCTAssertEqual(plan, resolved)
+    }
+
+    @MainActor
+    func testFailedFileImportKeepsLastGoodMissionAndCanRetrySameFile() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).kml")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let controller = PanchoController()
+        let xml = "<kml><Placemark><Point><coordinates>-70,-33,10</coordinates></Point></Placemark>"
+        try Data((xml + "</kml>").utf8).write(to: url)
+        XCTAssertTrue(controller.loadMission(from: url))
+        let original = try XCTUnwrap(controller.mission)
+        try Data((xml + "<Placemark>").utf8).write(to: url)
+        XCTAssertFalse(controller.loadMission(from: url))
+        XCTAssertNotNil(controller.lastMissionError)
+        XCTAssertEqual(controller.mission, original)
+        try Data((xml + "</kml>").utf8).write(to: url)
+        XCTAssertTrue(controller.loadMission(from: url))
+        XCTAssertNil(controller.lastMissionError)
+        XCTAssertEqual(controller.mission?.waypoints.count, 1)
+    }
+
+    @MainActor
+    func testGeofenceRejectionAndRelaunchAlwaysUseOriginalRoute() throws {
+        let t = DroneTelemetry(
+            latitude: -33, longitude: -70, relativeAltitude: 3,
+            vx: 0, vy: 0, vz: 0, pitch: 0, roll: 0, yaw: 10,
+            flightStateCode: 0x06, flightModeName: "GPS", timestamp: Date()
+        )
+        let points = [20.0, 45, 80, 175].enumerated().map { i, meters in
+            let pos = GeoMath.offsetCoordinate(lat: t.latitude, lon: t.longitude, northMeters: meters, eastMeters: 0)
+            return MissionWaypoint(index: i, latitude: pos.lat, longitude: pos.lon,
+                                   altitudeMeters: 12, speedMs: 1.25, targetYawDegrees: 43)
+        }
+        let route = SavedRoute(id: UUID(), name: "Ruta", createdAt: Date(), sourceFormat: "Grabada", waypoints: points)
+        let controller = PanchoController()
+        controller.configureTestState(connected: true, telemetry: t, mission: nil)
+        controller.safety.maxDistanceFromHomeMeters = 150
+        controller.loadSavedRoute(route)
+        let safety = controller.safety
+        let options = MissionLaunchOptions(
+            overrideAltitude: true, fixedAltitudeMeters: 25, overrideSpeed: true, fixedSpeedMs: 6,
+            capturePhotoAtEveryWaypoint: true, finishAction: .land, entryMode: .customWaypoint, customStartIndex: 1
+        )
+        for _ in 0..<2 {
+            controller.startMission(with: options)
+            XCTAssertTrue(controller.lastMissionError?.contains("WP 4") == true)
+            XCTAssertEqual(controller.mission, route.toMissionPlan())
+            XCTAssertEqual(controller.safety, safety)
+            XCTAssertEqual(controller.activeWaypointIndex, 0)
+        }
+        // Use an in-bounds route for a successful run and restart after STOP.
+        var shorter = route
+        shorter.waypoints.removeLast()
+        controller.loadSavedRoute(shorter)
+        controller.startMission(with: options)
+        XCTAssertEqual(controller.activeWaypointIndex, 1)
+        XCTAssertEqual(controller.mission?.waypoints[1].speedMs, 6)
+        XCTAssertEqual(controller.approachWaypoint?.altitudeMeters, 25)
+        controller.emergencyStop()
+        XCTAssertEqual(controller.safety, safety)
+        XCTAssertEqual(controller.mission, shorter.toMissionPlan())
+        for _ in 0..<2 {
+            controller.startMission(with: MissionLaunchOptions())
+            XCTAssertEqual(controller.missionState, .running)
+            XCTAssertEqual(controller.mission, shorter.toMissionPlan())
+            XCTAssertEqual(controller.activeWaypointIndex, 0)
+            XCTAssertEqual(controller.approachWaypoint?.altitudeMeters, 12)
+            controller.emergencyStop()
+        }
+    }
+
+    @MainActor
+    func testRepeatedPlaybackSendsPitchAndIgnoresStaleStopAfterReload() async throws {
+        let sim = SimulatedDroneTransport(startLat: -33, startLon: -70, startAlt: 10)
+        let controller = PanchoController()
+        controller.attachTransport(sim)
+        defer { controller.disconnectRC() }
+        sim.emitTelemetryFrame()
+        for _ in 0..<50 where !controller.hasAdequateGPS {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let wp = MissionWaypoint(index: 0, latitude: -33, longitude: -70, altitudeMeters: 10,
+                                 speedMs: 1.5, targetYawDegrees: 0, gimbalPitchDegrees: -30)
+        let second = MissionWaypoint(index: 1, latitude: -32.9999, longitude: -70, altitudeMeters: 10,
+                                     speedMs: 1.5, targetYawDegrees: 0, gimbalPitchDegrees: -60)
+        let plan = MissionPlan(name: "Tilt", sourceFormat: "Grabada", waypoints: [wp, second])
+        for run in 1...2 {
+            controller.loadGeneratedMission(plan, saveToLibrary: false)
+            controller.startMission()
+            XCTAssertEqual(controller.missionState, .running)
+            XCTAssertEqual(controller.activeWaypointIndex, 0)
+            for _ in 0..<80 where controller.activeWaypointIndex != 1 {
+                sim.emitTelemetryFrame()
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            XCTAssertEqual(controller.activeWaypointIndex, 1)
+            XCTAssertEqual(sim.gimbalCommands.value, Array(repeating: [-30.0, -60.0], count: run).flatMap { $0 })
+            controller.emergencyStop()
+        }
+        controller.loadGeneratedMission(plan, saveToLibrary: false)
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(controller.missionState, .idle)
+        XCTAssertEqual(controller.activeWaypointIndex, 0)
+        XCTAssertNil(controller.lastMissionError)
+        XCTAssertNil(controller.lastGuidance)
+        XCTAssertEqual(controller.mission, plan)
+    }
+
+    func testLegacySavedRouteDefaultsAndAbsoluteAltitudeRoundTrip() throws {
+        let legacy = """
+        {"id":"D7D735E8-3BFD-4610-9875-650642B94731","name":"Old","createdAt":"2026-12-14T18:15:21Z",
+         "sourceFormat":"Grabada","waypoints":[
+           {"index":0,"latitude":-33.4,"longitude":-70.1,"altitudeMeters":8,"speedMs":1.5,"targetYawDegrees":215}
+         ]}
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var route = try decoder.decode(SavedRoute.self, from: Data(legacy.utf8))
+        var plan = route.toMissionPlan()
+        XCTAssertEqual(plan.altitudeMode, .relative)
+        plan.resolveCameraTargets()
+        XCTAssertEqual(plan.waypoints.first?.targetYawDegrees, 215)
+        XCTAssertEqual(plan.waypoints.first?.gimbalPitchDegrees, 0)
+        XCTAssertEqual(plan.waypoints.first?.speedMs, 1.5)
+
+        route.altitudeMode = .absolute
+        route.hasAbsoluteAltitudeWarning = true
+        route.altitudeWarningMessage = "AMSL"
+        let saved = try JSONDecoder().decode(SavedRoute.self, from: JSONEncoder().encode(route))
+        XCTAssertTrue(saved.toMissionPlan().hasAbsoluteAltitudeWarning)
+        XCTAssertEqual(saved.toMissionPlan().altitudeWarningMessage, "AMSL")
+        let exported = try MissionParser.parseKML(data: Data(KMLExporter.generateKML(for: saved).utf8))
+        XCTAssertTrue(exported.hasAbsoluteAltitudeWarning)
+    }
+
     func testRouteRecorderStoreAndKMLExportRoundTrip() throws {
         var recorder = RouteRecorder()
         recorder.minHorizontalStepMeters = 3.0
@@ -391,8 +564,12 @@ final class PanchoControlTests: XCTestCase {
         pEast.latitude = cEast.lat; pEast.longitude = cEast.lon
         XCTAssertTrue(recorder.sample(pEast))
 
-        let points = recorder.stop(finalTelemetry: pEast)
-        XCTAssertEqual(points.count, 2)
+        pEast.vx = 1.75
+        XCTAssertTrue(recorder.sample(pEast, gimbalPitchDegrees: -45))
+        pEast.yaw = -25
+        XCTAssertTrue(recorder.sample(pEast, gimbalPitchDegrees: -45))
+        let points = recorder.stop(finalTelemetry: pEast, gimbalPitchDegrees: -45)
+        XCTAssertEqual(points.count, 4)
 
         // Persist in temp directory and reload
         let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -404,12 +581,16 @@ final class PanchoControlTests: XCTestCase {
         let reloaded = store.loadAll()
         XCTAssertEqual(reloaded.count, 1)
         XCTAssertEqual(reloaded.first?.name, "Vuelo Patio")
-        XCTAssertEqual(reloaded.first?.waypoints.count, 2)
+        XCTAssertEqual(reloaded.first?.waypoints, points)
 
         // Export to KML and parse it back with MissionParser!
         let kmlURL = try store.exportKML(saved)
         let parsedBack = try MissionParser.parseFile(at: kmlURL)
-        XCTAssertGreaterThanOrEqual(parsedBack.waypoints.count, 2)
+        XCTAssertEqual(parsedBack.waypoints.count, 4)
+        XCTAssertEqual(parsedBack.waypoints.map(\.gimbalPitchDegrees), [0, 0, -45, -45])
+        XCTAssertEqual(parsedBack.waypoints.last?.targetYawDegrees, 335)
+        XCTAssertEqual(parsedBack.waypoints.last?.speedMs, 1.75)
+        XCTAssertEqual(parsedBack.waypoints.first?.longitude, p0.longitude)
     }
 
     @MainActor
@@ -1036,7 +1217,7 @@ final class PanchoControlTests: XCTestCase {
         let wp2 = MissionWaypoint(index: 1, latitude: wp2Coord.lat, longitude: wp2Coord.lon, altitudeMeters: 15.0, label: "WP 2")
         let plan = MissionPlan(name: "Lejana", sourceFormat: "KMZ", waypoints: [wp1, wp2])
 
-        // Drone is ~300 m away from WP 1 (geofence default = 150 m)
+        // Drone is ~300 m away from WP 1 (custom geofence = 150 m)
         let droneCoord = GeoMath.offsetCoordinate(lat: wp1.latitude, lon: wp1.longitude, northMeters: 300.0, eastMeters: 0.0)
         let droneTelemetry = DroneTelemetry(
             latitude: droneCoord.lat, longitude: droneCoord.lon, relativeAltitude: 10.0,
@@ -1046,6 +1227,7 @@ final class PanchoControlTests: XCTestCase {
         )
         let controller = PanchoController()
         controller.configureTestState(connected: true, telemetry: droneTelemetry, mission: plan)
+        controller.safety.maxDistanceFromHomeMeters = 150
         controller.startMission()
 
         XCTAssertEqual(controller.missionState, .idle, "Entry WP outside geofence must block mission start")
@@ -1070,7 +1252,7 @@ final class PanchoControlTests: XCTestCase {
     }
 
     @MainActor
-    func testSafeClimbFirstInsertsVerticalWaypointBeforeRemoteEntry() {
+    func testSafeClimbFirstApproachesVerticallyWithoutRenumberingRemoteEntry() {
         let droneLat = -37.4620
         let droneLon = -72.3324
         let targetCoord = GeoMath.offsetCoordinate(lat: droneLat, lon: droneLon, northMeters: 21.2, eastMeters: 21.2)
@@ -1089,13 +1271,14 @@ final class PanchoControlTests: XCTestCase {
         controller.startMission()
 
         XCTAssertEqual(controller.missionState, .running)
-        XCTAssertEqual(controller.mission?.waypoints.count, 2, "Must insert vertical climb waypoint before entry WP")
-        XCTAssertEqual(controller.mission?.waypoints[0].label, "Ascenso seguro")
-        XCTAssertEqual(controller.mission?.waypoints[0].altitudeMeters ?? 0, 20.0, accuracy: 0.1)
+        XCTAssertEqual(controller.mission, plan)
+        XCTAssertEqual(controller.activeWaypointIndex, 0)
+        XCTAssertEqual(controller.approachWaypoint?.label, "Ascenso seguro")
+        XCTAssertEqual(controller.approachWaypoint?.altitudeMeters ?? 0, 20.0, accuracy: 0.1)
         let climbDist = GeoMath.distanceMeters(
             fromLat: droneLat, fromLon: droneLon,
-            toLat: controller.mission?.waypoints[0].latitude ?? 0,
-            toLon: controller.mission?.waypoints[0].longitude ?? 0
+            toLat: controller.approachWaypoint?.latitude ?? 0,
+            toLon: controller.approachWaypoint?.longitude ?? 0
         )
         XCTAssertLessThan(climbDist, 0.5, "Climb-First waypoint must be directly above the drone's current GPS")
         controller.emergencyStop(reason: "Test cleanup")
@@ -1306,6 +1489,228 @@ final class PanchoControlTests: XCTestCase {
         }
     }
 
+    func testKilometerLegLimitIsIndependentOfHomeRadiusAndSelectedEntry() {
+        let lat = -33.0
+        let lon = -70.0
+        func waypoint(_ i: Int, _ north: Double) -> MissionWaypoint {
+            let c = GeoMath.offsetCoordinate(lat: lat, lon: lon, northMeters: north, eastMeters: 0)
+            return MissionWaypoint(index: i, latitude: c.lat, longitude: c.lon, altitudeMeters: 10)
+        }
+        let first = waypoint(0, -500)
+        let drone = DroneTelemetry(
+            latitude: first.latitude, longitude: first.longitude, relativeAltitude: 10,
+            vx: 0, vy: 0, vz: 0, pitch: 0, roll: 0, yaw: 0,
+            flightStateCode: 0x06, flightModeName: "GPS", batteryPercent: 100, timestamp: Date()
+        )
+        let home = waypoint(1, 500).coordinate
+        var plan = MissionPlan(name: "1 km", sourceFormat: "KML", waypoints: [first, waypoint(1, 500)])
+        let limits = SafetyLimits()
+        XCTAssertEqual(limits.maxDistanceFromHomeMeters, 1_000)
+        XCTAssertTrue(PreFlightValidator.validate(
+            mission: plan, startIndex: 0, isConnected: true, telemetry: drone, safety: limits,
+            physicalStickDeflected: false, homeCoordinate: home
+        ).ok, "Exactly 1 km ending at Home should be allowed with enough battery")
+
+        // Both points are just over 500 m from Home, but their separation is over 1 km.
+        let middle = waypoint(0, 0).coordinate
+        plan.waypoints[1] = waypoint(1, 501)
+        var centered = drone
+        centered.latitude = lat
+        let blocked = PreFlightValidator.checkRoute(
+            mission: plan, startIndex: 0, telemetry: centered, safety: limits,
+            homeCoordinate: middle, relativeNoGPS: false
+        )
+        XCTAssertTrue(blocked.distanceFailure?.contains("WP 1 → WP 2") == true)
+        let skipped = PreFlightValidator.checkRoute(
+            mission: plan, startIndex: 1, telemetry: centered, safety: limits,
+            homeCoordinate: middle, relativeNoGPS: false
+        )
+        XCTAssertNil(skipped.distanceFailure)
+        XCTAssertEqual(skipped.requiredPercent, 76)
+        XCTAssertNotNil(PreFlightValidator.checkRoute(
+            mission: plan, startIndex: 1, telemetry: drone, safety: limits,
+            homeCoordinate: middle, relativeNoGPS: false
+        ).distanceFailure, "The approach from the aircraft is also limited to 1 km")
+    }
+
+    func testBatteryWarningsIncludeApproachReturnAndReserveWithoutCappingAt95() {
+        var drone = DroneTelemetry(
+            latitude: -33, longitude: -70, relativeAltitude: 10,
+            vx: 0, vy: 0, vz: 0, pitch: 0, roll: 0, yaw: 0,
+            flightStateCode: 0x06, flightModeName: "GPS", batteryPercent: 47, timestamp: Date()
+        )
+        var limits = SafetyLimits()
+        limits.lowBatteryWarningPercent = 25
+        func check(_ north: Double) -> RouteCheck {
+            let c = GeoMath.offsetCoordinate(lat: drone.latitude, lon: drone.longitude, northMeters: north, eastMeters: 0)
+            let wp = MissionWaypoint(index: 0, latitude: c.lat, longitude: c.lon, altitudeMeters: 10)
+            let plan = MissionPlan(name: "Out and back", sourceFormat: "KML", waypoints: [wp])
+            return PreFlightValidator.checkRoute(mission: plan, startIndex: 0, telemetry: drone,
+                                                 safety: limits, homeCoordinate: nil, relativeNoGPS: false)
+        }
+        let low = check(200)
+        XCTAssertEqual(low.requiredPercent, 48)
+        XCTAssertTrue(low.batteryWarning?.contains("47%") == true)
+        XCTAssertTrue(low.batteryWarning?.contains("48%") == true)
+        drone.batteryPercent = 48
+        XCTAssertNil(check(200).batteryWarning)
+        drone.batteryPercent = 100
+        let long = check(1_000)
+        XCTAssertNil(long.distanceFailure)
+        XCTAssertEqual(long.requiredPercent, 137)
+        XCTAssertNotNil(long.batteryWarning)
+        drone.batteryPercent = nil
+        XCTAssertNil(check(200).availablePercent)
+    }
+
+    @MainActor
+    func testBatteryConsentIsOptionalSingleUseAndPreservesLaunchOptions() throws {
+        let drone = DroneTelemetry(
+            latitude: -33, longitude: -70, relativeAltitude: 10,
+            vx: 0, vy: 0, vz: 0, pitch: 0, roll: 0, yaw: 0,
+            flightStateCode: 0x06, flightModeName: "GPS", batteryPercent: 35, timestamp: Date()
+        )
+        let first = MissionWaypoint(index: 0, latitude: -33, longitude: -70, altitudeMeters: 10)
+        let position = GeoMath.offsetCoordinate(lat: -33, lon: -70, northMeters: 200, eastMeters: 0)
+        let second = MissionWaypoint(index: 1, latitude: position.lat, longitude: position.lon, altitudeMeters: 10)
+        let plan = MissionPlan(name: "Battery", sourceFormat: "KML", waypoints: [first, second])
+        let controller = PanchoController()
+        controller.configureTestState(connected: true, telemetry: drone, mission: plan)
+        let originalLimits = controller.safety
+        let options = MissionLaunchOptions(overrideSpeed: true, fixedSpeedMs: 1.5, finishAction: .land,
+                                           entryMode: .customWaypoint, customStartIndex: 1)
+        controller.startMission(with: options)
+        let cancelled = try XCTUnwrap(controller.pendingBatteryLaunch)
+        XCTAssertTrue(cancelled.message.contains("35%"))
+        XCTAssertTrue(cancelled.message.contains("43%"))
+        XCTAssertTrue(cancelled.message.contains("WP 2"))
+        XCTAssertEqual(controller.missionState, .idle)
+        XCTAssertNil(controller.lastMissionError)
+        controller.cancelBatteryLaunch()
+        XCTAssertNil(controller.pendingBatteryLaunch)
+        XCTAssertEqual(controller.mission, plan)
+        XCTAssertEqual(controller.safety, originalLimits)
+
+        controller.startMission(with: options)
+        let pending = try XCTUnwrap(controller.pendingBatteryLaunch)
+        controller.confirmBatteryLaunch(id: cancelled.id)
+        XCTAssertEqual(controller.missionState, .idle)
+        controller.confirmBatteryLaunch(id: pending.id)
+        XCTAssertNil(controller.pendingBatteryLaunch)
+        XCTAssertEqual(controller.missionState, .running)
+        XCTAssertEqual(controller.activeWaypointIndex, 1)
+        XCTAssertEqual(controller.safety.finishAction, .land)
+        XCTAssertEqual(controller.mission?.waypoints[1].speedMs, 1.5)
+        controller.pauseMission()
+        controller.confirmBatteryLaunch(id: pending.id)
+        XCTAssertEqual(controller.missionState, .paused)
+        controller.startMission()
+        XCTAssertNotNil(controller.pendingBatteryLaunch)
+        XCTAssertFalse(controller.missionState.isActive)
+        controller.cancelBatteryLaunch()
+    }
+
+    @MainActor
+    func testOverFullChargeWarningRevalidatesSafetyAndExpiresOnReload() throws {
+        let drone = DroneTelemetry(
+            latitude: -33, longitude: -70, relativeAltitude: 10,
+            vx: 0, vy: 0, vz: 0, pitch: 0, roll: 0, yaw: 0,
+            flightStateCode: 0x06, flightModeName: "GPS", batteryPercent: 100, timestamp: Date()
+        )
+        let c = GeoMath.offsetCoordinate(lat: -33, lon: -70, northMeters: 1_000, eastMeters: 0)
+        let wp = MissionWaypoint(index: 0, latitude: c.lat, longitude: c.lon, altitudeMeters: 10)
+        let plan = MissionPlan(name: "Long", sourceFormat: "KML", waypoints: [wp])
+        let controller = PanchoController()
+        controller.configureTestState(connected: true, telemetry: drone, mission: plan)
+        controller.startMission()
+        let first = try XCTUnwrap(controller.pendingBatteryLaunch)
+        XCTAssertTrue(first.message.contains("132%"))
+        controller.safety.maxDistanceFromHomeMeters = 150
+        controller.confirmBatteryLaunch(id: first.id)
+        XCTAssertEqual(controller.missionState, .idle)
+        XCTAssertTrue(controller.lastMissionError?.contains("geovalla") == true)
+        XCTAssertNil(controller.pendingBatteryLaunch)
+
+        controller.safety.maxDistanceFromHomeMeters = 1_000
+        controller.startMission()
+        let beforeReload = try XCTUnwrap(controller.pendingBatteryLaunch)
+        controller.loadGeneratedMission(plan, saveToLibrary: false)
+        controller.confirmBatteryLaunch(id: beforeReload.id)
+        XCTAssertEqual(controller.missionState, .idle)
+        controller.startMission()
+        let current = try XCTUnwrap(controller.pendingBatteryLaunch)
+        controller.confirmBatteryLaunch(id: current.id)
+        XCTAssertEqual(controller.missionState, .running)
+        controller.emergencyStop()
+    }
+
+    @MainActor
+    func testReturnHomeBatteryPromptPausesPriorRouteUntilPilotDecides() async throws {
+        let drone = DroneTelemetry(
+            latitude: -33, longitude: -70, relativeAltitude: 10,
+            vx: 0, vy: 0, vz: 0, pitch: 0, roll: 0, yaw: 0,
+            flightStateCode: 0x06, flightModeName: "GPS", batteryPercent: 18, timestamp: Date()
+        )
+        let wp = MissionWaypoint(index: 0, latitude: -33.0001, longitude: -70, altitudeMeters: 10)
+        let plan = MissionPlan(name: "Prior", sourceFormat: "KML", waypoints: [wp])
+        let controller = PanchoController()
+        controller.configureTestState(connected: true, telemetry: drone, mission: plan)
+        controller.startMission()
+        let first = try XCTUnwrap(controller.pendingBatteryLaunch)
+        controller.confirmBatteryLaunch(id: first.id)
+        XCTAssertTrue(controller.missionState.isActive)
+        controller.returnToHome()
+        let returning = try XCTUnwrap(controller.pendingBatteryLaunch)
+        XCTAssertEqual(controller.missionState, .paused)
+        XCTAssertNotEqual(returning.id, first.id)
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(controller.missionState, .paused)
+        XCTAssertEqual(controller.pendingBatteryLaunch, returning)
+        controller.confirmBatteryLaunch(id: returning.id)
+        XCTAssertTrue(controller.missionState.isActive)
+        XCTAssertEqual(controller.mission?.sourceFormat, "RTH")
+        controller.emergencyStop()
+    }
+
+    func testNoGPSChecksCommandDistancesInsteadOfPreviewCoordinates() throws {
+        let plan = try MissionParser.parseRelativeScript(
+            "ADELANTE 1001", originLat: -33, originLon: -70
+        )
+        let result = PreFlightValidator.checkRoute(
+            mission: plan, startIndex: 0, telemetry: .empty, safety: SafetyLimits(),
+            homeCoordinate: nil, relativeNoGPS: true
+        )
+        XCTAssertNotNil(result.distanceFailure)
+        XCTAssertEqual(result.requiredPercent, 76)
+    }
+
+    @MainActor
+    func testInFlightRouteWarningAboveLowBatteryThreshold() async throws {
+        let sim = SimulatedDroneTransport(startLat: -33, startLon: -70, startAlt: 10, batteryPercent: 80)
+        let controller = PanchoController()
+        controller.attachTransport(sim)
+        defer { controller.disconnectRC() }
+        sim.emitTelemetryFrame()
+        for _ in 0..<50 where controller.telemetry.batteryPercent != 80 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let position = GeoMath.offsetCoordinate(lat: -33, lon: -70, northMeters: 200, eastMeters: 0)
+        let wp = MissionWaypoint(index: 0, latitude: position.lat, longitude: position.lon, altitudeMeters: 10)
+        let plan = MissionPlan(name: "Battery", sourceFormat: "KML", waypoints: [wp])
+        controller.loadGeneratedMission(plan, saveToLibrary: false)
+        controller.startMission()
+        XCTAssertEqual(controller.missionState, .running)
+        sim.setBatteryPercent(35)
+        for _ in 0..<75 where controller.routeBatteryWarning == nil {
+            sim.emitTelemetryFrame()
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertFalse(controller.isLowBattery)
+        XCTAssertTrue(controller.routeBatteryWarning?.contains("35%") == true)
+        XCTAssertTrue(controller.routeBatteryWarning?.contains("43%") == true)
+        XCTAssertEqual(controller.missionState, .running)
+    }
+
     func testPreFlightValidatorChecksFullRouteGeofenceBatteryAndSticks() {
         let wp1 = MissionWaypoint(index: 0, latitude: -37.4620, longitude: -72.3324, altitudeMeters: 15.0, label: "WP 1")
         let farWP2Coord = GeoMath.offsetCoordinate(lat: wp1.latitude, lon: wp1.longitude, northMeters: 220.0, eastMeters: 0.0)
@@ -1318,7 +1723,8 @@ final class PanchoControlTests: XCTestCase {
             flightStateCode: 0x06, flightModeName: "GPS Normal",
             gpsSatellites: 14, batteryPercent: 80, timestamp: Date()
         )
-        let limits = SafetyLimits() // maxDistanceFromHomeMeters = 150 m
+        var limits = SafetyLimits()
+        limits.maxDistanceFromHomeMeters = 150
 
         // WP 1 is 0 m away, but WP 2 is 220 m away -> must be blocked pre-flight
         let resGeo = PreFlightValidator.validate(
@@ -1337,15 +1743,16 @@ final class PanchoControlTests: XCTestCase {
         XCTAssertFalse(resStick.ok)
         XCTAssertTrue(resStick.failureReason?.contains("sticks físicos") == true)
 
-        // Low battery (18% when reserve is 20%) -> blocked pre-flight
+        // Below the reserve, the estimate requires pilot acknowledgement.
         var lowBat = base
         lowBat.batteryPercent = 18
         let resBat = PreFlightValidator.validate(
             mission: shortPlan, startIndex: 0, isConnected: true,
             telemetry: lowBat, safety: limits, physicalStickDeflected: false
         )
-        XCTAssertFalse(resBat.ok)
-        XCTAssertTrue(resBat.failureReason?.contains("batería") == true)
+        XCTAssertTrue(resBat.ok)
+        XCTAssertNil(resBat.failureReason)
+        XCTAssertTrue(resBat.batteryWarning?.contains("18%") == true)
     }
 
     @MainActor
@@ -1417,6 +1824,11 @@ final class PanchoControlTests: XCTestCase {
             XCTFail("Expected emergencyStop on physical stick deflection, got \(controller.missionState)")
         }
 
+        // Re-centering must allow a new launch without losing brief in-flight overrides.
+        controller.startMission()
+        XCTAssertTrue(controller.lastMissionError?.contains("sticks físicos") == true)
+        sim.injectPhysicalStickDeflection(false)
+
         // Fault 2: Immediate MFi stream disconnect callback -> emergencyStop without waiting 1.2 s OSD timeout
         sim.emitTelemetryFrame()
         try await Task.sleep(for: .milliseconds(120))
@@ -1468,6 +1880,7 @@ private final class SimulatedDroneTransport: DroneTransport, @unchecked Sendable
     private var yawDeg: Double = 0
     private var sats: Int = 14
     private var batteryPct: Int
+    let gimbalCommands = LockedValue<[Double]>([])
     private var receivedStickFrames: Int = 0
     private var receivedDiscreteActions: [UInt8] = []
 
@@ -1506,7 +1919,10 @@ private final class SimulatedDroneTransport: DroneTransport, @unchecked Sendable
         }
         let responses = parserBox.withLock { $0.feed(bytes) }
         for resp in responses {
-            if resp.cmdSet == 0x01 && resp.cmdId == 0x0A {
+            if resp.cmdSet == 0x04 && resp.cmdId == 0x01, resp.payload.count >= 2 {
+                let pitch = UInt16(resp.payload[0]) | UInt16(resp.payload[1]) << 8
+                gimbalCommands.withLock { $0.append(Double(Int16(bitPattern: pitch)) / 10) }
+            } else if resp.cmdSet == 0x01 && resp.cmdId == 0x0A {
                 stateLock.lock()
                 receivedStickFrames += 1
                 stateLock.unlock()
@@ -1522,6 +1938,12 @@ private final class SimulatedDroneTransport: DroneTransport, @unchecked Sendable
     @discardableResult
     func writeLatestStick(_ bytes: [UInt8]) -> Bool {
         write(bytes)
+    }
+
+    func setBatteryPercent(_ percent: Int) {
+        stateLock.lock()
+        batteryPct = percent
+        stateLock.unlock()
     }
 
     func emitTelemetryFrame() {
@@ -1572,10 +1994,10 @@ private final class SimulatedDroneTransport: DroneTransport, @unchecked Sendable
         }
     }
 
-    func injectPhysicalStickDeflection() {
+    func injectPhysicalStickDeflection(_ deflected: Bool = true) {
         // 0x06/0x05 with channel 0 deflected to 1400 (center = 1024)
         var payload = [UInt8](repeating: 0, count: 8)
-        let ch: [UInt16] = [1400, 1024, 1024, 1024]
+        let ch: [UInt16] = [deflected ? 1400 : 1024, 1024, 1024, 1024]
         for i in 0..<4 {
             payload[i * 2] = UInt8(ch[i] & 0xFF)
             payload[i * 2 + 1] = UInt8((ch[i] >> 8) & 0xFF)

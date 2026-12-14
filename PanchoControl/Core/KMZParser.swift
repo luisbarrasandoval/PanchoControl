@@ -13,6 +13,8 @@ struct MissionWaypoint: Sendable, Identifiable, Equatable, Codable {
     var hoverSeconds: Double
     /// Optional explicit heading in degrees [0, 360). Nil means face along path.
     var targetYawDegrees: Double?
+    /// Absolute commanded camera pitch. Missing values inherit the last pitch in the route.
+    var gimbalPitchDegrees: Double?
     /// If true (e.g. Mapping Grid or Ghost Route Timelapse), automatically captures a 1080p photo on arrival.
     var capturePhoto: Bool
     /// If > 0, records local MP4 video for this many seconds while hovering at the waypoint.
@@ -38,6 +40,7 @@ struct MissionWaypoint: Sendable, Identifiable, Equatable, Codable {
         speedMs: Double = 2.0,
         hoverSeconds: Double = 0,
         targetYawDegrees: Double? = nil,
+        gimbalPitchDegrees: Double? = nil,
         capturePhoto: Bool = false,
         recordVideoSeconds: Double = 0,
         aiTriggerTarget: String? = nil,
@@ -53,6 +56,7 @@ struct MissionWaypoint: Sendable, Identifiable, Equatable, Codable {
         self.speedMs = speedMs
         self.hoverSeconds = hoverSeconds
         self.targetYawDegrees = targetYawDegrees
+        self.gimbalPitchDegrees = gimbalPitchDegrees
         self.capturePhoto = capturePhoto
         self.recordVideoSeconds = recordVideoSeconds
         self.aiTriggerTarget = aiTriggerTarget
@@ -62,7 +66,7 @@ struct MissionWaypoint: Sendable, Identifiable, Equatable, Codable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, index, latitude, longitude, altitudeMeters, speedMs, hoverSeconds, targetYawDegrees, capturePhoto, recordVideoSeconds, aiTriggerTarget, aiTriggerAction, aiScanSeconds, label
+        case id, index, latitude, longitude, altitudeMeters, speedMs, hoverSeconds, targetYawDegrees, gimbalPitchDegrees, capturePhoto, recordVideoSeconds, aiTriggerTarget, aiTriggerAction, aiScanSeconds, label
     }
 
     init(from decoder: Decoder) throws {
@@ -75,6 +79,7 @@ struct MissionWaypoint: Sendable, Identifiable, Equatable, Codable {
         speedMs = try c.decodeIfPresent(Double.self, forKey: .speedMs) ?? 2.0
         hoverSeconds = try c.decodeIfPresent(Double.self, forKey: .hoverSeconds) ?? 0
         targetYawDegrees = try c.decodeIfPresent(Double.self, forKey: .targetYawDegrees)
+        gimbalPitchDegrees = try c.decodeIfPresent(Double.self, forKey: .gimbalPitchDegrees)
         capturePhoto = try c.decodeIfPresent(Bool.self, forKey: .capturePhoto) ?? false
         recordVideoSeconds = try c.decodeIfPresent(Double.self, forKey: .recordVideoSeconds) ?? 0
         aiTriggerTarget = try c.decodeIfPresent(String.self, forKey: .aiTriggerTarget)
@@ -160,6 +165,34 @@ struct MissionPlan: Sendable, Equatable {
             )
         }
         return total
+    }
+
+    /// Resolve camera targets from route geometry alone, before any approach or custom entry.
+    /// The first leg sets the initial bearing. Vertical legs retain the previous heading.
+    mutating func resolveCameraTargets() {
+        guard let first = waypoints.first else { return }
+        func bearing(_ a: MissionWaypoint, _ b: MissionWaypoint) -> Double {
+            GeoMath.bearingDegrees(fromLat: a.latitude, fromLon: a.longitude,
+                                   toLat: b.latitude, toLon: b.longitude)
+        }
+        var heading = waypoints.first(where: {
+            $0.latitude != first.latitude || $0.longitude != first.longitude
+        }).map { bearing(first, $0) } ?? 0
+        var pitch = 0.0
+        for i in waypoints.indices {
+            let point = waypoints[i]
+            if let yaw = point.targetYawDegrees {
+                heading = yaw
+            } else if i > 0 {
+                let previous = waypoints[i - 1]
+                if previous.latitude != point.latitude || previous.longitude != point.longitude {
+                    heading = bearing(previous, point)
+                }
+            }
+            pitch = max(-90, min(20, point.gimbalPitchDegrees ?? pitch))
+            waypoints[i].targetYawDegrees = heading
+            waypoints[i].gimbalPitchDegrees = pitch
+        }
     }
 
     /// Translates all waypoints so `waypoints[0]` sits at `(newOriginLat, newOriginLon)`,
@@ -296,10 +329,12 @@ enum MissionParser {
         let delegate = KMLXMLDelegate()
         let xml = XMLParser(data: data)
         xml.delegate = delegate
-        xml.parse()
+        guard xml.parse(), xml.parserError == nil else {
+            throw xml.parserError ?? MissionParseError.noWaypointsFound
+        }
 
         let rawWaypoints = !delegate.pointWaypoints.isEmpty
-            ? delegate.pointWaypoints
+            ? delegate.orderedPoints
             : delegate.lineStringWaypoints
 
         let deduped = deduplicateConsecutive(rawWaypoints)
@@ -343,7 +378,13 @@ enum MissionParser {
                     toLat: wp.latitude, toLon: wp.longitude
                 )
                 let dh = abs(last.altitudeMeters - wp.altitudeMeters)
-                if d < 0.2 && dh < 0.2 {
+                if d < 0.2 && dh < 0.2,
+                   last.speedMs == wp.speedMs, last.targetYawDegrees == wp.targetYawDegrees,
+                   last.gimbalPitchDegrees == wp.gimbalPitchDegrees,
+                   last.hoverSeconds == 0, wp.hoverSeconds == 0,
+                   !last.capturePhoto, !wp.capturePhoto,
+                   last.recordVideoSeconds == 0, wp.recordVideoSeconds == 0,
+                   last.aiTriggerTarget == nil, wp.aiTriggerTarget == nil {
                     continue
                 }
             }
@@ -617,7 +658,19 @@ private final class KMLXMLDelegate: NSObject, XMLParserDelegate {
     var resolvedAltitudeMode: AltitudeReferenceMode = .unknown
     var rawAltitudeModeLabel: String?
 
-    private var currentElement = ""
+    // Only reorder a complete, unambiguous set of WPML indices. Preserve KML document order.
+    private var pointIndices: [Int] = []
+    var orderedPoints: [MissionWaypoint] {
+        guard pointIndices.count == pointWaypoints.count,
+              Set(pointIndices).count == pointIndices.count else { return pointWaypoints }
+        return zip(pointIndices, pointWaypoints).sorted { $0.0 < $1.0 }.map { $0.1 }
+    }
+
+    private var placemarkIndex: Int?
+    private var placemarkYaw: Double?
+    private var placemarkPitch: Double?
+    private var followWayline = false
+    private var dataName: String?
     private var currentText = ""
 
     // Global defaults from DJI WPML missionConfig
@@ -645,7 +698,6 @@ private final class KMLXMLDelegate: NSObject, XMLParserDelegate {
         attributes attributeDict: [String: String] = [:]
     ) {
         let name = stripNamespace(elementName)
-        currentElement = name
         currentText = ""
 
         switch name {
@@ -658,6 +710,12 @@ private final class KMLXMLDelegate: NSObject, XMLParserDelegate {
             placemarkUsedEllipsoidHeight = false
             placemarkSpeed = nil
             placemarkHover = 0
+            placemarkIndex = nil
+            placemarkYaw = nil
+            placemarkPitch = nil
+            followWayline = false
+        case "Data":
+            dataName = attributeDict["name"]
         case "Point":
             inPoint = true
         case "LineString", "LinearRing", "Polygon":
@@ -679,7 +737,14 @@ private final class KMLXMLDelegate: NSObject, XMLParserDelegate {
         namespaceURI: String?,
         qualifiedName qName: String?
     ) {
-        let name = stripNamespace(elementName)
+        var name = stripNamespace(elementName)
+        if name == "value", let dataName {
+            switch dataName {
+            case "pancho.waypointSpeed", "pancho.hoverTime", "pancho.waypointHeadingAngle", "pancho.gimbalPitchAngle":
+                name = String(dataName.dropFirst("pancho.".count))
+            default: break
+            }
+        }
         let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
 
         switch name {
@@ -696,33 +761,55 @@ private final class KMLXMLDelegate: NSObject, XMLParserDelegate {
                     }
                 }
             }
+        case "Data":
+            dataName = nil
+        case "index":
+            if inPlacemark, let index = Int(text), index >= 0, index < Int.max { placemarkIndex = index }
+        case "waypointHeadingMode":
+            if inPlacemark { followWayline = text.lowercased() == "followwayline" }
+        case "waypointHeadingAngle", "aircraftHeading":
+            if inPlacemark, !inCameraView, let angle = Double(text), angle.isFinite {
+                let yaw = angle.truncatingRemainder(dividingBy: 360)
+                placemarkYaw = yaw < 0 ? yaw + 360 : yaw
+            }
+        case "gimbalPitchAngle", "gimbalPitchRotateAngle":
+            if inPlacemark, !inCameraView, let angle = Double(text), angle.isFinite {
+                placemarkPitch = max(-90, min(20, angle))
+            }
         case "autoFlightSpeed":
-            if let v = Double(text), v > 0 { globalSpeed = v }
+            if let v = Double(text), v.isFinite, v > 0 { globalSpeed = v }
         case "globalHeight":
-            if let v = Double(text), v > 0 { globalAltitude = v }
+            if let v = Double(text), v.isFinite, v > 0 { globalAltitude = v }
         case "name":
             if inPlacemark, !text.isEmpty { placemarkName = text }
         case "executeHeight", "height":
-            if inPlacemark, let v = Double(text) { placemarkExecuteHeight = v }
+            if inPlacemark, let v = Double(text), v.isFinite { placemarkExecuteHeight = v }
         case "ellipsoidHeight":
-            if inPlacemark, let v = Double(text) {
+            if inPlacemark, let v = Double(text), v.isFinite {
                 if placemarkExecuteHeight == nil {
                     placemarkExecuteHeight = v
                     placemarkUsedEllipsoidHeight = true
                 }
             }
         case "waypointSpeed":
-            if inPlacemark, let v = Double(text), v > 0 { placemarkSpeed = v }
+            if inPlacemark, let v = Double(text), v.isFinite, v > 0 { placemarkSpeed = v }
         case "hoverTime":
-            if inPlacemark, let v = Double(text), v >= 0 { placemarkHover = v }
+            if inPlacemark, let v = Double(text), v.isFinite, v >= 0 { placemarkHover = v }
         case "coordinates":
             let tuples = text.split(whereSeparator: { $0.isWhitespace })
             for tuple in tuples {
-                let comps = tuple.split(separator: ",")
+                let comps = tuple.split(separator: ",", omittingEmptySubsequences: false)
                 guard comps.count >= 2,
                       let lon = Double(comps[0]),
-                      let lat = Double(comps[1]) else { continue }
+                      let lat = Double(comps[1]), abs(lon) <= 180, abs(lat) <= 90 else {
+                    parser.abortParsing()
+                    return
+                }
                 let alt = comps.count >= 3 ? Double(comps[2]) : nil
+                if comps.count >= 3, !comps[2].isEmpty, alt?.isFinite != true {
+                    parser.abortParsing()
+                    return
+                }
                 if inPlacemark {
                     if inPoint {
                         placemarkPointCoords.append((lon, lat, alt))
@@ -765,7 +852,8 @@ private final class KMLXMLDelegate: NSObject, XMLParserDelegate {
                 for coord in placemarkPointCoords {
                     let coordAlt = (coord.alt ?? 0) > 0.01 ? coord.alt : nil
                     let alt = placemarkExecuteHeight ?? coordAlt ?? globalAltitude
-                    let label = placemarkName.isEmpty ? "WP \(pointWaypoints.count + 1)" : placemarkName
+                    let label = placemarkName.isEmpty ? "WP \((placemarkIndex ?? pointWaypoints.count) + 1)" : placemarkName
+                    if let placemarkIndex { pointIndices.append(placemarkIndex) }
                     pointWaypoints.append(MissionWaypoint(
                         index: pointWaypoints.count,
                         latitude: coord.lat,
@@ -773,6 +861,8 @@ private final class KMLXMLDelegate: NSObject, XMLParserDelegate {
                         altitudeMeters: max(1.5, alt),
                         speedMs: speed,
                         hoverSeconds: placemarkHover,
+                        targetYawDegrees: followWayline ? nil : placemarkYaw,
+                        gimbalPitchDegrees: placemarkPitch,
                         label: label
                     ))
                 }
@@ -789,6 +879,8 @@ private final class KMLXMLDelegate: NSObject, XMLParserDelegate {
                         altitudeMeters: max(1.5, alt),
                         speedMs: speed,
                         hoverSeconds: placemarkHover,
+                        targetYawDegrees: followWayline ? nil : placemarkYaw,
+                        gimbalPitchDegrees: placemarkPitch,
                         label: label
                     ))
                 }

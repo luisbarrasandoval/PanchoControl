@@ -72,8 +72,21 @@ struct SafetyLimits: Sendable, Equatable {
     var maxVerticalSpeedMs: Double = 1.0
     /// Maximum allowed relative altitude (m).
     var maxAltitudeMeters: Double = 50.0
+    /// Maximum horizontal length of each flight leg, independent of the Home radius.
+    static let maxLegMeters = 1_000.0
+    /// Account for roundoff when converting a point on the boundary to GPS coordinates and back.
+    private static let distanceEpsilon = 1e-6
+
+    static func exceedsLegLimit(_ meters: Double) -> Bool {
+        !meters.isFinite || meters > maxLegMeters + distanceEpsilon
+    }
+
+    func exceedsHomeRadius(_ meters: Double) -> Bool {
+        !meters.isFinite || meters > maxDistanceFromHomeMeters + Self.distanceEpsilon
+    }
+
     /// Maximum allowed distance from takeoff/home point (m).
-    var maxDistanceFromHomeMeters: Double = 150.0
+    var maxDistanceFromHomeMeters: Double = 1_000.0
     /// Horizontal arrival radius to advance to next waypoint (m).
     var arrivalRadiusMeters: Double = 1.5
     /// Altitude tolerance to consider waypoint reached (m).
@@ -104,6 +117,13 @@ struct SafetyLimits: Sendable, Equatable {
     var flightProfile: FlightProfile = .normal
     /// Audible + haptic outdoor alerts.
     var audioAlertsEnabled: Bool = true
+}
+
+struct BatteryLaunchConfirmation: Identifiable, Sendable, Equatable {
+    let id = UUID()
+    let message: String
+    let entryIndex: Int
+    let useRelativeNoGPS: Bool
 }
 
 struct MissionResumeCheckpoint: Sendable, Equatable {
@@ -308,6 +328,9 @@ final class PanchoController {
     private(set) var homeCoordinate: CLLocationCoordinate2D?
     private(set) var trailCoordinates: [CLLocationCoordinate2D] = []
     private(set) var isLowBattery = false
+    private(set) var routeBatteryWarning: String?
+    private(set) var pendingBatteryLaunch: BatteryLaunchConfirmation?
+    private var lastRouteCheckAt: TimeInterval = 0
     var followDroneOnMap = true
 
     var distanceToHomeMeters: Double? {
@@ -324,7 +347,14 @@ final class PanchoController {
     var draftAltitudeMeters: Double = 15.0
 
     // Mission & Guidance
-    private(set) var mission: MissionPlan?
+    /// Only explicit loads and edits change the source. Launch overrides live in the execution copy.
+    private(set) var loadedMission: MissionPlan? {
+        didSet { discardLaunchOverrides() }
+    }
+    private var launchOverrides: (plan: MissionPlan, stick: Double, finish: MissionFinishAction, climb: Bool)?
+    var mission: MissionPlan? { launchOverrides?.plan ?? loadedMission }
+    private(set) var approachWaypoint: MissionWaypoint?
+    private var missionRevision = 0
     private(set) var missionState: MissionState = .idle
     private(set) var activeWaypointIndex: Int = 0
     private(set) var lastGuidance: GuidanceOutput?
@@ -447,13 +477,22 @@ final class PanchoController {
 
     private func bindFlightCoreCallbacks() {
         flightCore.setSnapshotHandler { [weak self] snap in
-            Task { @MainActor [weak self] in
-                self?.applyFlightCoreSnapshot(snap)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, snap.revision == self.missionRevision else { return }
+                self.applyFlightCoreSnapshot(snap)
             }
         }
-        flightCore.setEventHandler { [weak self] event in
-            Task { @MainActor [weak self] in
-                self?.handleFlightCoreEvent(event)
+        flightCore.setEventHandler { [weak self] event, revision in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if revision != self.missionRevision {
+                    // Preserve diagnostics and recording cleanup, never run old waypoint/finish actions.
+                    switch event {
+                    case .log, .stopVideoRecording: break
+                    default: return
+                    }
+                }
+                self.handleFlightCoreEvent(event)
             }
         }
     }
@@ -465,12 +504,18 @@ final class PanchoController {
         if let h = snap.homeCoordinate {
             homeCoordinate = h
         }
+        // A delayed pause snapshot from the previous route must not cancel a new return prompt.
+        if missionState.isActive && !snap.missionState.isActive && pendingBatteryLaunch == nil {
+            discardLaunchOverrides()
+        }
+        approachWaypoint = snap.approachWaypoint
         missionState = snap.missionState
         activeWaypointIndex = snap.activeWaypointIndex
         isRunningRelativeNoGPS = snap.isRunningRelativeNoGPS
         lastGuidance = snap.lastGuidance
         lastStickOutput = snap.lastStickOutput
         isLowBattery = snap.isLowBattery
+        updateRouteBatteryWarning()
         rejectedGPSGlitches = snap.rejectedGPSGlitches
         transportStats = snap.transportStats
         blackboxSampleCount = snap.blackboxSampleCount
@@ -478,7 +523,7 @@ final class PanchoController {
         seenCommands = seenCmdCountsBox.value
 
         if isRecordingRoute {
-            if recorder.sample(telemetry) {
+            if recorder.sample(telemetry, gimbalPitchDegrees: gimbalPitchDegrees) {
                 recordedWaypoints = recorder.waypoints
             }
         }
@@ -488,10 +533,33 @@ final class PanchoController {
         updateIdleTimer()
     }
 
+    /// Run on the UI side of the snapshot boundary, away from the 20 Hz control loop.
+    private func updateRouteBatteryWarning() {
+        guard missionState.isActive, let mission else {
+            routeBatteryWarning = nil
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastRouteCheckAt >= 1 else { return }
+        lastRouteCheckAt = now
+        guard isRunningRelativeNoGPS || telemetry.hasValidGPS else { return }
+        let check = PreFlightValidator.checkRoute(
+            mission: mission, startIndex: activeWaypointIndex, telemetry: telemetry, safety: safety,
+            homeCoordinate: homeCoordinate, relativeNoGPS: isRunningRelativeNoGPS
+        )
+        if let warning = check.batteryWarning, routeBatteryWarning == nil {
+            audioHaptics.play(.lowBattery)
+            log(warning, category: .safety)
+        }
+        routeBatteryWarning = check.batteryWarning
+    }
+
     private func handleFlightCoreEvent(_ event: FlightCoreEvent) {
         switch event {
         case .log(let cat, let msg):
             log(msg, category: cat)
+        case .gimbalPitchCommanded(let pitch):
+            gimbalPitchDegrees = pitch
         case .waypointReached:
             audioHaptics.play(.waypointReached)
         case .capturePhoto(let label):
@@ -581,11 +649,14 @@ final class PanchoController {
     /// Immediately neutralizes sticks and pauses any active mission when iOS interrupts the app
     /// (incoming phone call, screen lock, or switching apps).
     func handleAppLifecycleInterruption(reason: String) {
+        cancelBatteryLaunch()
         guard missionState.isActive else { return }
         missionState = .paused
+        approachWaypoint = nil
         isRunningRelativeNoGPS = false
         lastStickOutput = .neutral
         flightCore.pauseMission(reason: "⚠️ \(reason)")
+        discardLaunchOverrides()
         showToast("⏸️ Misión pausada (interrupción iOS)")
         updateIdleTimer()
     }
@@ -747,6 +818,7 @@ final class PanchoController {
     }
 
     func disconnectRC() {
+        cancelBatteryLaunch()
         if missionState.isActive {
             emergencyStop(reason: "Desconexión del control")
         }
@@ -758,6 +830,9 @@ final class PanchoController {
         videoDecoder.reset()
         videoStats = videoDecoder.stats
         isConnected = false
+        telemetry.batteryPercent = nil
+        telemetry.batteryVoltageV = nil
+        isLowBattery = false
         transportName = "Desconectado"
         isOsdFresh = false
         lastOsdAgeSeconds = nil
@@ -805,7 +880,8 @@ final class PanchoController {
 
     // MARK: - Mission Loading
 
-    func loadMission(from url: URL) {
+    @discardableResult
+    func loadMission(from url: URL) -> Bool {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
@@ -814,8 +890,7 @@ final class PanchoController {
         let originAlt = max(5.0, telemetry.relativeAltitude)
 
         do {
-            let sizeBytes = (try? Data(contentsOf: url).count) ?? 0
-            log("Importando archivo '\(url.lastPathComponent)' (\(sizeBytes) bytes)...", category: .mission)
+            log("Importando archivo '\(url.lastPathComponent)'...", category: .mission)
             let plan = try MissionParser.parseFile(
                 at: url,
                 originLat: originLat,
@@ -824,8 +899,12 @@ final class PanchoController {
                 originHeading: telemetry.heading360
             )
             applyLoadedMission(plan)
+            return true
         } catch {
-            log("Error cargando archivo '\(url.lastPathComponent)': \(error.localizedDescription)", category: .mission)
+            let message = "Error cargando archivo '\(url.lastPathComponent)': \(error.localizedDescription)"
+            lastMissionError = message
+            log(message, category: .mission)
+            return false
         }
     }
 
@@ -853,11 +932,24 @@ final class PanchoController {
         if missionState.isActive {
             emergencyStop(reason: "Nueva misión cargada")
         }
-        mission = plan
+        if activeTrackEnabled { activeTrackEnabled = false }
+        missionRevision += 1
+        routeBatteryWarning = nil
+        loadedMission = plan
+        approachWaypoint = nil
+        lastGuidance = nil
+        lastStickOutput = .neutral
         activeWaypointIndex = 0
+        safeClimbFirstEnabled = true
+        var limits = safety
+        limits.altitudeMode = .fromRoute
+        limits.speedMode = .fromRoute
+        limits.yawMode = .fromRoute
+        limits.lockedYawDegrees = nil
+        safety = limits
         isRunningRelativeNoGPS = false
         missionState = .idle
-        flightCore.resetForLoadedMission(plan)
+        flightCore.resetForLoadedMission(plan, revision: missionRevision)
         lastMissionError = nil
         trailCoordinates = telemetry.hasValidGPS ? [telemetry.coordinate] : []
         log(String(format: "Misión '%@' cargada (%@): %d waypoints, %.1f m totales.",
@@ -871,7 +963,7 @@ final class PanchoController {
 
     /// Rewrites all waypoints in the active mission to a safe relative altitude and clears AMSL warnings.
     func applySafeRelativeAltitude(_ meters: Double) {
-        guard var current = mission else { return }
+        guard !missionState.isActive, var current = loadedMission else { return }
         let safeAlt = max(2.0, min(meters, safety.maxAltitudeMeters))
         for i in current.waypoints.indices {
             current.waypoints[i].altitudeMeters = safeAlt
@@ -879,7 +971,7 @@ final class PanchoController {
         current.altitudeMode = .relative
         current.hasAbsoluteAltitudeWarning = false
         current.altitudeWarningMessage = nil
-        mission = current
+        loadedMission = current
         lastMissionError = nil
         showToast("Altura segura aplicada: \(Int(safeAlt)) m")
         log("Altura relativa segura aplicada (\(String(format: "%.1f m", safeAlt))) a \(current.waypoints.count) waypoints.", category: .mission)
@@ -888,10 +980,8 @@ final class PanchoController {
     /// Applies pre-flight overrides (fixed altitude/speed, photo capture, stick scale, finish action)
     /// to the active mission before launching.
     func applyLaunchOptions(_ options: MissionLaunchOptions) {
-        safety.maxStickScale = max(0.15, min(0.80, options.maxStickScale))
-        safety.finishAction = options.finishAction
-
-        guard var current = mission else { return }
+        guard !missionState.isActive, var current = loadedMission else { return }
+        discardLaunchOverrides()
         if options.overrideAltitude {
             let safeAlt = max(2.0, min(options.fixedAltitudeMeters, safety.maxAltitudeMeters))
             for i in current.waypoints.indices {
@@ -915,7 +1005,11 @@ final class PanchoController {
                 }
             }
         }
-        mission = current
+        launchOverrides = (plan: current, stick: safety.maxStickScale, finish: safety.finishAction, climb: safeClimbFirstEnabled)
+        var limits = safety
+        limits.maxStickScale = max(0.15, min(0.80, options.maxStickScale))
+        limits.finishAction = options.finishAction
+        safety = limits
         activeWaypointIndex = resolveEntryIndex(for: options, in: current)
         safeClimbFirstEnabled = options.safeClimbFirst
         lastMissionError = nil
@@ -928,9 +1022,21 @@ final class PanchoController {
                    safety.finishAction.rawValue), category: .mission)
     }
 
+    private func discardLaunchOverrides() {
+        pendingBatteryLaunch = nil
+        guard let overrides = launchOverrides else { return }
+        launchOverrides = nil
+        var limits = safety
+        limits.maxStickScale = overrides.stick
+        limits.finishAction = overrides.finish
+        safety = limits
+        safeClimbFirstEnabled = overrides.climb
+    }
+
     func startMission(with options: MissionLaunchOptions) {
+        guard !missionState.isActive else { return }
         applyLaunchOptions(options)
-        startMission()
+        launchPreparedMission()
     }
 
     /// Minimum GPS satellite count required for GPS-guided waypoint missions when satellite count is reported in OSD.
@@ -948,7 +1054,7 @@ final class PanchoController {
     /// Distance in meters from the drone's current GPS position to the given waypoint index.
     func distanceToWaypoint(at index: Int) -> Double? {
         guard telemetry.hasValidGPS,
-              let mission,
+              let mission = loadedMission,
               mission.waypoints.indices.contains(index) else { return nil }
         let wp = mission.waypoints[index]
         return GeoMath.distanceMeters(
@@ -975,11 +1081,12 @@ final class PanchoController {
 
     /// Translates the active mission so its first waypoint aligns with the drone's current GPS position.
     func relocateMissionToDrone() {
-        guard telemetry.hasValidGPS, let current = mission else {
+        guard !missionState.isActive else { return }
+        guard telemetry.hasValidGPS, let current = loadedMission else {
             showToast("Sin GPS válido para trasladar la ruta")
             return
         }
-        mission = current.relocated(toLat: telemetry.latitude, lon: telemetry.longitude)
+        loadedMission = current.relocated(toLat: telemetry.latitude, lon: telemetry.longitude)
         activeWaypointIndex = 0
         lastMissionError = nil
         showToast("📍 Ruta trasladada a tu posición actual")
@@ -994,7 +1101,29 @@ final class PanchoController {
     static let minimumAirborneAltitudeMeters: Double = 0.5
 
     func startMission() {
+        guard !missionState.isActive else { return }
+        discardLaunchOverrides()
+        activeWaypointIndex = 0
+        launchPreparedMission()
+    }
+
+    func cancelBatteryLaunch() {
+        guard pendingBatteryLaunch != nil else { return }
+        discardLaunchOverrides()
+        activeWaypointIndex = 0
+    }
+
+    func confirmBatteryLaunch(id: UUID) {
+        guard let pending = pendingBatteryLaunch, pending.id == id else { return }
+        pendingBatteryLaunch = nil
+        // Idle snapshots may have reset the index while the alert was visible.
+        activeWaypointIndex = pending.entryIndex
+        launchPreparedMission(confirmation: pending)
+    }
+
+    private func launchPreparedMission(confirmation: BatteryLaunchConfirmation? = nil) {
         lastMissionError = nil
+        approachWaypoint = nil
 
         guard var activeMission = mission, !activeMission.waypoints.isEmpty else {
             rejectMissionStart("No hay misión cargada.", category: .mission)
@@ -1010,11 +1139,30 @@ final class PanchoController {
             isConnected: isConnected,
             telemetry: telemetry,
             safety: safety,
-            physicalStickDeflected: flightCore.isPhysicalStickDeflected
+            physicalStickDeflected: flightCore.isPhysicalStickDeflected,
+            homeCoordinate: homeCoordinate
         )
         guard check.ok else {
             rejectMissionStart(check.failureReason ?? "Validación pre-vuelo fallida.", category: check.failureCategory)
             return
+        }
+
+        // Acknowledgement applies only to the estimate. Always revalidate the live flight state.
+        if let confirmation, check.useRelativeNoGPS != confirmation.useRelativeNoGPS {
+            rejectMissionStart("Cambió el modo GPS. Revisa la ruta antes de iniciar.", category: .safety)
+            return
+        }
+        if let warning = check.batteryWarning {
+            if confirmation == nil {
+                let entry = check.useRelativeNoGPS ? "modo relativo" : "WP \(activeWaypointIndex + 1)"
+                pendingBatteryLaunch = BatteryLaunchConfirmation(
+                    message: "\(activeMission.name) · \(entry)\n\n\(warning)\n\n¿Quieres continuar de todos modos?",
+                    entryIndex: activeWaypointIndex, useRelativeNoGPS: check.useRelativeNoGPS
+                )
+                log(warning, category: .safety)
+                return
+            }
+            log("El piloto confirmó el inicio con aviso de batería. \(warning)", category: .safety)
         }
 
         let useRelativeNoGPS = check.useRelativeNoGPS
@@ -1024,6 +1172,9 @@ final class PanchoController {
         } else {
             isRunningRelativeNoGPS = false
 
+            if activeMission.sourceFormat != "RTH" {
+                activeMission.resolveCameraTargets()
+            }
             // Safe Approach (Climb-First): climb vertically at current GPS before horizontal transit
             let entryWP = activeMission.waypoints[activeWaypointIndex]
             let distToEntry = GeoMath.distanceMeters(
@@ -1033,7 +1184,7 @@ final class PanchoController {
             let rawEntryAlt = (safety.altitudeMode == .fixed) ? safety.fixedAltitudeMeters : entryWP.altitudeMeters
             let entryTargetAlt = max(1.5, min(rawEntryAlt, safety.maxAltitudeMeters))
             if safeClimbFirstEnabled && distToEntry > 5.0 && telemetry.relativeAltitude < entryTargetAlt - 0.8 {
-                let climbWP = MissionWaypoint(
+                approachWaypoint = MissionWaypoint(
                     index: activeWaypointIndex,
                     latitude: telemetry.latitude,
                     longitude: telemetry.longitude,
@@ -1041,35 +1192,21 @@ final class PanchoController {
                     speedMs: min(2.0, entryWP.speedMs),
                     label: "Ascenso seguro"
                 )
-                activeMission.waypoints.insert(climbWP, at: activeWaypointIndex)
-                for i in activeMission.waypoints.indices {
-                    activeMission.waypoints[i].index = i
-                }
-                self.mission = activeMission
                 log(String(format: "🛡️ Ascenso seguro (Climb-First) insertado: subir a %.1f m antes de volar %.0f m hacia %@.",
                            entryTargetAlt, distToEntry, entryWP.label), category: .safety)
             }
 
-            if let existingHome = homeCoordinate {
-                let d = GeoMath.distanceMeters(
-                    fromLat: existingHome.latitude, fromLon: existingHome.longitude,
-                    toLat: telemetry.latitude, toLon: telemetry.longitude
-                )
-                if d > 5_000 {
-                    homeCoordinate = telemetry.coordinate
-                    log("Home re-fijado a la ubicación actual del dron.", category: .osd)
-                }
-            } else {
-                homeCoordinate = telemetry.coordinate
-            }
+            if homeCoordinate == nil { homeCoordinate = telemetry.coordinate }
         }
 
-        flightCore.clearPhysicalStickDeflection()
+        missionRevision += 1
         if safety.yawMode == .lockCurrent {
             safety.lockedYawDegrees = telemetry.heading360
         } else {
             safety.lockedYawDegrees = nil
         }
+        lastRouteCheckAt = 0
+        routeBatteryWarning = nil
         missionState = .running
         updateIdleTimer()
         if isRunningRelativeNoGPS {
@@ -1086,6 +1223,8 @@ final class PanchoController {
         }
         flightCore.startMission(
             plan: activeMission,
+            revision: missionRevision,
+            approach: approachWaypoint,
             startIndex: activeWaypointIndex,
             useRelativeNoGPS: useRelativeNoGPS,
             safety: safety,
@@ -1095,6 +1234,8 @@ final class PanchoController {
     }
 
     private func rejectMissionStart(_ reason: String, category: LogCategory) {
+        discardLaunchOverrides()
+        activeWaypointIndex = 0
         lastMissionError = reason
         showToast(reason)
         log(reason, category: category)
@@ -1104,21 +1245,25 @@ final class PanchoController {
     func configureTestState(connected: Bool, telemetry: DroneTelemetry, mission: MissionPlan?) {
         self.isConnected = connected
         self.telemetry = telemetry
-        self.mission = mission
+        missionRevision += 1
+        self.loadedMission = mission
+        self.activeWaypointIndex = 0
         self.missionState = .idle
         self.lastMissionError = nil
         self.flightCore.clearPhysicalStickDeflection()
-        self.flightCore.resetForLoadedMission(mission)
+        self.flightCore.resetForLoadedMission(mission, revision: missionRevision)
         self.flightCore.ingestTelemetry(telemetry)
     }
 
     func pauseMission() {
         guard missionState.isActive else { return }
         missionState = .paused
+        approachWaypoint = nil
         isRunningRelativeNoGPS = false
         lastStickOutput = .neutral
         updateIdleTimer()
         flightCore.pauseMission()
+        discardLaunchOverrides()
     }
 
     /// Immediate safety stop: cancels mission, sends spaced neutral stick burst, yields full control to RC-N3.
@@ -1126,10 +1271,12 @@ final class PanchoController {
         discreteRetryTimer?.invalidate()
         discreteRetryTimer = nil
         missionState = .emergencyStopped(reason)
+        approachWaypoint = nil
         isRunningRelativeNoGPS = false
         lastStickOutput = .neutral
         updateIdleTimer()
         flightCore.emergencyStop(reason: reason, keepLoopRunning: isConnected)
+        discardLaunchOverrides()
     }
 
     // MARK: - Hardware Probes & Discrete Commands
@@ -1246,7 +1393,7 @@ final class PanchoController {
         activeWaypointIndex = min(cp.nextWaypointIndex, max(0, cp.mission.waypoints.count - 1))
         safeClimbFirstEnabled = true
         log("🔋 Reanudando misión '\(cp.mission.name)' desde WP \(activeWaypointIndex + 1)/\(cp.mission.waypoints.count) (Climb-First)...", category: .mission)
-        startMission()
+        launchPreparedMission()
     }
 
     func clearResumeCheckpoint() {
@@ -1269,11 +1416,13 @@ final class PanchoController {
             label: "Home (RTH)"
         )
         let rthPlan = MissionPlan(name: "Regreso a Home", sourceFormat: "RTH", waypoints: [rthWaypoint])
-        mission = rthPlan
+        // A battery prompt for the return leg must not leave the old route flying behind it.
+        if missionState.isActive { pauseMission() }
+        loadedMission = rthPlan
         activeWaypointIndex = 0
         safety.finishAction = .hover
         log("🏠 Iniciando Regreso a Home (Alt \(String(format: "%.1fm", rthWaypoint.altitudeMeters)))...", category: .flight)
-        startMission()
+        launchPreparedMission()
     }
 
     // MARK: - Interactive Tap-to-Plan Map Waypoints
@@ -1418,7 +1567,7 @@ final class PanchoController {
             log("Aviso: grabando ruta, esperando fijación GPS válida...", category: .route)
         }
         recorder.minHorizontalStepMeters = recorderMinStepMeters
-        recorder.start(initialTelemetry: telemetry)
+        recorder.start(initialTelemetry: telemetry, gimbalPitchDegrees: gimbalPitchDegrees)
         isRecordingRoute = true
         recordedWaypoints = recorder.waypoints
         updateIdleTimer()
@@ -1428,7 +1577,7 @@ final class PanchoController {
 
     func markManualWaypoint() {
         guard isRecordingRoute else { return }
-        if recorder.sample(telemetry, force: true) {
+        if recorder.sample(telemetry, gimbalPitchDegrees: gimbalPitchDegrees, force: true) {
             recordedWaypoints = recorder.waypoints
             log("📍 Waypoint manual #\(recordedWaypoints.count) marcado (Alt \(String(format: "%.1fm", telemetry.relativeAltitude))).")
         } else {
@@ -1438,7 +1587,7 @@ final class PanchoController {
 
     func stopAndSaveRecordedRoute(name: String) {
         guard isRecordingRoute else { return }
-        let points = recorder.stop(finalTelemetry: telemetry)
+        let points = recorder.stop(finalTelemetry: telemetry, gimbalPitchDegrees: gimbalPitchDegrees)
         isRecordingRoute = false
         recordedWaypoints = []
         updateIdleTimer()
@@ -1475,7 +1624,7 @@ final class PanchoController {
     }
 
     func saveCurrentMissionToLibrary(customName: String? = nil) {
-        guard let mission, !mission.waypoints.isEmpty else {
+        guard let mission = loadedMission, !mission.waypoints.isEmpty else {
             log("No hay misión cargada para guardar.")
             return
         }
@@ -1486,7 +1635,10 @@ final class PanchoController {
             createdAt: Date(),
             sourceFormat: mission.sourceFormat,
             waypoints: mission.waypoints,
-            relativeSteps: mission.relativeSteps
+            relativeSteps: mission.relativeSteps,
+            altitudeMode: mission.altitudeMode,
+            hasAbsoluteAltitudeWarning: mission.hasAbsoluteAltitudeWarning,
+            altitudeWarningMessage: mission.altitudeWarningMessage
         )
         persistRoute(route)
         log("💾 Misión '\(route.name)' guardada en el Administrador de Rutas.")

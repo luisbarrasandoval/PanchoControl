@@ -187,8 +187,7 @@ struct MissionsView: View {
 
                                 Spacer()
 
-                                let isCurrentlyLoaded = (controller.mission?.name == route.name
-                                                         && controller.mission?.waypoints.count == route.waypoints.count)
+                                let isCurrentlyLoaded = controller.loadedMission == route.toMissionPlan()
 
                                 Button {
                                     controller.loadSavedRoute(route)
@@ -363,7 +362,10 @@ struct MissionsView: View {
 
                     VStack(alignment: .leading, spacing: 4) {
                         LabeledContent("Geovalla desde Home", value: String(format: "%.0f m", controller.safety.maxDistanceFromHomeMeters))
-                        Slider(value: $controller.safety.maxDistanceFromHomeMeters, in: 20...500, step: 10)
+                        Slider(value: $controller.safety.maxDistanceFromHomeMeters, in: 20...1_000, step: 10)
+                        Text("Distancia máxima entre waypoints: 1 km.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -554,7 +556,12 @@ struct MissionsView: View {
                     guard let url = urls.first else { return }
                     switch fileImportTarget {
                     case .loadMission:
-                        controller.loadMission(from: url)
+                        if !controller.loadMission(from: url), let message = controller.lastMissionError {
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(350))
+                                importErrorMessage = message
+                            }
+                        }
                     case .editKMZ:
                         do {
                             let doc = try KMZEditableDocument.load(from: url)

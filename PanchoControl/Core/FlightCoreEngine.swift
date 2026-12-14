@@ -4,6 +4,8 @@ import Foundation
 /// Immutable snapshot published from the dedicated 20 Hz Flight Core loop to `@MainActor` UI at ~10 Hz
 /// (or immediately on state transitions, failsafes, or waypoint events).
 struct FlightCoreSnapshot: Sendable {
+    let revision: Int
+    let approachWaypoint: MissionWaypoint?
     let telemetry: DroneTelemetry
     let isOsdFresh: Bool
     let lastOsdAgeSeconds: Double?
@@ -22,6 +24,7 @@ struct FlightCoreSnapshot: Sendable {
 
 enum FlightCoreEvent: Sendable {
     case log(LogCategory, String)
+    case gimbalPitchCommanded(Double)
     case waypointReached(index: Int, label: String)
     case capturePhoto(String)
     case startVideoRecording(seconds: Double, label: String)
@@ -47,7 +50,8 @@ final class FlightCoreEngine: @unchecked Sendable {
     private let transportBox = LockedValue<(any DroneTransport)?>(nil)
     private let latestTelemetryBox = LockedValue<DroneTelemetry?>(nil)
     private let latestBatteryBox = LockedValue<BatteryStatus?>(nil)
-    private let physicalStickDeflectedBox = LockedValue(false)
+    // Preflight needs the latest position. In flight, latch even a brief override between ticks.
+    private let physicalSticks = LockedValue((deflected: false, pendingOverride: false))
     private let linkDisconnectedReasonBox = LockedValue<String?>(nil)
     private let latestAIDetectionTokensBox = LockedValue<Set<String>>([])
     private let activeTrackEnabledBox = LockedValue(false)
@@ -56,6 +60,11 @@ final class FlightCoreEngine: @unchecked Sendable {
     // State exclusively mutated on `controlQueue`
     private var framing: LinkFraming = .rclink
     private var senderByte: UInt8 = 0x02
+    private var revision = 0
+    private var approachWaypoint: MissionWaypoint?
+    private var entryIndex = 0
+    private var commandedPitch: Double?
+    private var pitchReadyAt: TimeInterval = 0
     private var mission: MissionPlan?
     private var safety = SafetyLimits()
     private var stateMachine = FlightStateMachine()
@@ -91,7 +100,7 @@ final class FlightCoreEngine: @unchecked Sendable {
     let blackbox = BlackboxRecorder()
 
     private let onSnapshotBox = LockedValue<(@Sendable (FlightCoreSnapshot) -> Void)?>(nil)
-    private let onEventBox = LockedValue<(@Sendable (FlightCoreEvent) -> Void)?>(nil)
+    private let onEventBox = LockedValue<(@Sendable (FlightCoreEvent, Int) -> Void)?>(nil)
 
     // MARK: - Callbacks
 
@@ -99,7 +108,7 @@ final class FlightCoreEngine: @unchecked Sendable {
         onSnapshotBox.value = handler
     }
 
-    func setEventHandler(_ handler: (@Sendable (FlightCoreEvent) -> Void)?) {
+    func setEventHandler(_ handler: (@Sendable (FlightCoreEvent, Int) -> Void)?) {
         onEventBox.value = handler
     }
 
@@ -114,8 +123,9 @@ final class FlightCoreEngine: @unchecked Sendable {
     }
 
     func ingestPhysicalStickDeflection(_ deflected: Bool) {
-        if deflected {
-            physicalStickDeflectedBox.value = true
+        physicalSticks.withLock { sticks in
+            sticks.deflected = deflected
+            if deflected { sticks.pendingOverride = true }
         }
     }
 
@@ -142,12 +152,23 @@ final class FlightCoreEngine: @unchecked Sendable {
 
     func sendGimbalPitch(_ degrees: Double) {
         controlQueue.async { [weak self] in
-            guard let self, let transport = self.transportBox.value, transport.isOpen else { return }
-            let frame = FlightControlPackets.gimbalPitchFrame(degrees: degrees, sender: self.senderByte)
-            let wire = RCLinkEnvelope.encode(DUMLCodec.encode(frame), framing: self.framing, route: transport.currentRoute)
-            _ = transport.write(wire)
-            self.emitEvent(.log(.flight, String(format: "🎥 Gimbal pitch → %.0f°", degrees)))
+            self?.sendGimbalPitchLocked(degrees)
         }
+    }
+
+    private func sendGimbalPitchLocked(_ degrees: Double) {
+        guard let transport = transportBox.value, transport.isOpen else { return }
+        let duration: UInt8 = 8
+        let frame = FlightControlPackets.gimbalPitchFrame(degrees: degrees, durationTenths: duration, sender: senderByte)
+        let wire = RCLinkEnvelope.encode(DUMLCodec.encode(frame), framing: framing, route: transport.currentRoute)
+        guard transport.write(wire) else {
+            emitEvent(.log(.flight, "No se pudo enviar la inclinación de cámara."))
+            return
+        }
+        commandedPitch = degrees
+        pitchReadyAt = ProcessInfo.processInfo.systemUptime + Double(duration) / 10
+        emitEvent(.gimbalPitchCommanded(degrees))
+        emitEvent(.log(.flight, String(format: "🎥 Gimbal pitch → %.0f°", degrees)))
     }
 
     func ingestLinkDisconnected(reason: String) {
@@ -159,17 +180,28 @@ final class FlightCoreEngine: @unchecked Sendable {
     }
 
     var isPhysicalStickDeflected: Bool {
-        physicalStickDeflectedBox.value
+        physicalSticks.value.deflected
     }
 
     func clearPhysicalStickDeflection() {
-        physicalStickDeflectedBox.value = false
+        physicalSticks.value = (false, false)
+    }
+
+    private func consumePhysicalOverride() -> Bool {
+        physicalSticks.withLock { sticks in
+            defer { sticks.pendingOverride = false }
+            return sticks.deflected || sticks.pendingOverride
+        }
     }
 
     // MARK: - Transport & Configuration Sync
 
     func setTransport(_ transport: (any DroneTransport)?, framing: LinkFraming, senderByte: UInt8) {
         transportBox.value = transport
+        if transport == nil {
+            latestBatteryBox.value = nil
+            latestTelemetryBox.value = nil
+        }
         linkDisconnectedReasonBox.value = nil
         controlQueue.async { [weak self] in
             guard let self else { return }
@@ -177,6 +209,8 @@ final class FlightCoreEngine: @unchecked Sendable {
             self.senderByte = senderByte
             if transport == nil {
                 self.homeCoordinate = nil
+                self.currentTelemetry = .empty
+                self.isLowBattery = false
                 self.sanityFilter.reset()
             }
         }
@@ -203,9 +237,13 @@ final class FlightCoreEngine: @unchecked Sendable {
         }
     }
 
-    func resetForLoadedMission(_ plan: MissionPlan?) {
+    func resetForLoadedMission(_ plan: MissionPlan?, revision: Int) {
         controlQueue.async { [weak self] in
             guard let self else { return }
+            self.revision = revision
+            self.commandedPitch = nil
+            self.pitchReadyAt = 0
+            self.approachWaypoint = nil
             self.mission = plan
             self.activeWaypointIndex = 0
             self.isRunningRelativeNoGPS = false
@@ -251,19 +289,29 @@ final class FlightCoreEngine: @unchecked Sendable {
 
     func startMission(
         plan: MissionPlan,
+        revision: Int,
+        approach: MissionWaypoint?,
         startIndex: Int,
         useRelativeNoGPS: Bool,
         safety: SafetyLimits,
         homeCoordinate: CLLocationCoordinate2D?,
         initialTelemetry: DroneTelemetry
     ) {
-        physicalStickDeflectedBox.value = false
+        physicalSticks.withLock { $0.pendingOverride = $0.deflected }
         linkDisconnectedReasonBox.value = nil
         controlQueue.async { [weak self] in
             guard let self else { return }
+            self.revision = revision
+            self.commandedPitch = nil
+            self.pitchReadyAt = 0
             self.mission = plan
             self.safety = safety
             self.activeWaypointIndex = max(0, min(startIndex, max(0, plan.waypoints.count - 1)))
+            self.entryIndex = self.activeWaypointIndex
+            self.approachWaypoint = approach
+            self.lastStickOutput = .neutral
+            self.lastGuidance = nil
+            self.lastCrossTrackMeters = 0
             self.isRunningRelativeNoGPS = useRelativeNoGPS
             self.homeCoordinate = homeCoordinate ?? (initialTelemetry.hasValidGPS ? initialTelemetry.coordinate : nil)
             self.initialFlightStateCode = initialTelemetry.flightStateCode
@@ -284,6 +332,9 @@ final class FlightCoreEngine: @unchecked Sendable {
             self.sanityFilter.reset()
             _ = self.sanityFilter.filter(initialTelemetry)
             _ = self.stateMachine.transition(to: .running)
+            if !useRelativeNoGPS, let pitch = plan.waypoints[self.entryIndex].gimbalPitchDegrees {
+                self.sendGimbalPitchLocked(pitch)
+            }
             self.blackbox.startSession(missionName: plan.name)
             self.publishSnapshotLocked()
         }
@@ -396,11 +447,7 @@ final class FlightCoreEngine: @unchecked Sendable {
         }
 
         // 3. Independent SafetySupervisor evaluation (has full veto over sticks)
-        let physDeflected = physicalStickDeflectedBox.withLock { v -> Bool in
-            let was = v
-            v = false
-            return was
-        }
+        let physDeflected = consumePhysicalOverride()
         let disconnectReason = linkDisconnectedReasonBox.value
         let decision = safetySupervisor.evaluate(
             telemetry: currentTelemetry,
@@ -545,8 +592,9 @@ final class FlightCoreEngine: @unchecked Sendable {
             return
         }
 
-        let target = mission.waypoints[activeWaypointIndex]
-        let previous = activeWaypointIndex > 0 ? mission.waypoints[activeWaypointIndex - 1] : nil
+        // A vertical approach never consumes a route index or contributes a previous leg.
+        let target = approachWaypoint ?? mission.waypoints[activeWaypointIndex]
+        let previous = activeWaypointIndex > entryIndex ? mission.waypoints[activeWaypointIndex - 1] : nil
         let adv = guidanceController.step(
             telemetry: currentTelemetry,
             target: target,
@@ -568,7 +616,18 @@ final class FlightCoreEngine: @unchecked Sendable {
             reached: adv.reached
         )
 
-        if adv.reached {
+        if adv.reached, approachWaypoint != nil {
+            approachWaypoint = nil
+            guidanceController.reset()
+            applyStickLocked(.neutral)
+            sentStick = .neutral
+            stateChangedNow = true
+            emitEvent(.log(.mission, "Ascenso seguro completado. Aproximando al waypoint inicial."))
+        } else if adv.reached && nowUptime < pitchReadyAt {
+            // Give the absolute pitch command its transition time before triggering actions.
+            applyStickLocked(.neutral)
+            sentStick = .neutral
+        } else if adv.reached {
             if target.capturePhoto {
                 emitEvent(.capturePhoto(target.label))
             }
@@ -631,7 +690,11 @@ final class FlightCoreEngine: @unchecked Sendable {
         emitEvent(.waypointReached(index: activeWaypointIndex, label: finished.label))
         if activeWaypointIndex + 1 < mission.waypoints.count {
             activeWaypointIndex += 1
-            guidanceController.resetForNewWaypoint(mission.waypoints[activeWaypointIndex].id)
+            let next = mission.waypoints[activeWaypointIndex]
+            if let pitch = next.gimbalPitchDegrees, pitch != commandedPitch {
+                sendGimbalPitchLocked(pitch)
+            }
+            guidanceController.resetForNewWaypoint(next.id)
             _ = stateMachine.transition(to: .running)
         } else {
             completeMissionLocked(mission: mission, wasNoGPS: false)
@@ -836,11 +899,7 @@ final class FlightCoreEngine: @unchecked Sendable {
 
     private func tickActiveTrackLocked(now: Date) {
         // ActiveTrack shares the same physical stick override & airborne safety checks
-        let physDeflected = physicalStickDeflectedBox.withLock { v -> Bool in
-            let was = v
-            v = false
-            return was
-        }
+        let physDeflected = consumePhysicalOverride()
         if physDeflected || linkDisconnectedReasonBox.value != nil {
             activeTrackEnabledBox.value = false
             sendSpacedNeutralBurstLocked()
@@ -959,6 +1018,8 @@ final class FlightCoreEngine: @unchecked Sendable {
         let age: Double? = currentTelemetry.timestamp == .distantPast ? nil : now.timeIntervalSince(currentTelemetry.timestamp)
         let fresh = age.map { $0 < safety.osdTimeoutSeconds } ?? false
         let snap = FlightCoreSnapshot(
+            revision: revision,
+            approachWaypoint: stateMachine.state.isActive ? approachWaypoint : nil,
             telemetry: currentTelemetry,
             isOsdFresh: fresh,
             lastOsdAgeSeconds: age,
@@ -978,6 +1039,6 @@ final class FlightCoreEngine: @unchecked Sendable {
     }
 
     private func emitEvent(_ event: FlightCoreEvent) {
-        onEventBox.value?(event)
+        onEventBox.value?(event, revision)
     }
 }
